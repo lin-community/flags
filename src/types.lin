@@ -184,15 +184,8 @@ pub struct EvalContext {
 
 fun CloneFlagMap(src: Map[String, FlagValue]) -> Map[String, FlagValue] {
 	let out: Map[String, FlagValue] = [:]
-	let keys = src.Keys()
-	var i: I64 = 0
-	for i < keys.Len() {
-		let k = keys[i]
-		match src.Get(k) {
-			.Some(v) => out.Set(k, v)
-			.None => {}
-		}
-		i += 1
+	for k, v in src {
+		out.Set(k, v)
 	}
 	out
 }
@@ -234,15 +227,8 @@ def EvalContext {
 
 	pub fun ToExprEnv(self) -> expr.Env {
 		let env: expr.Env = [:]
-		let keys = self.attributes.Keys()
-		var i: I64 = 0
-		for i < keys.Len() {
-			let k = keys[i]
-			match self.attributes.Get(k) {
-				.Some(v) => env.Set(k, v.ToExprValue())
-				.None => {}
-			}
-			i += 1
+		for k, v in self.attributes {
+			env.Set(k, v.ToExprValue())
 		}
 		// Canonical subject key and environment cannot be spoofed by user attributes.
 		env.Set("key", expr.ExprValue.Str(self.key))

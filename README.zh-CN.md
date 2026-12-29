@@ -15,10 +15,19 @@
 
 ```toml
 [dependencies]
-"lin-community/flags" = "0.1.0"
+"lin-community/flags" = "0.1.2"
 ```
 
-需要 Lin `>=0.22.0`。
+需要 Lin `>=0.22.0-rc.1`。
+
+## 基准测试
+
+在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`--opt speed --samples 5 --time 200ms`）上实测：
+
+| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 |
+| --- | --- | --- | --- |
+| `BenchHashBucket1000` | `1.1 ms`（`172.7 KB / 5,023 allocs`） | `333.4 us`（`31.0 KB / 991 allocs`） | **3.30x** |
+| `BenchEvalRuleAndRollout` | `3.8 us`（`1.9 KB / 17 allocs`） | `1.6 us`（`770 B / 4 allocs`） | **2.38x** |
 
 ## 快速开始
 

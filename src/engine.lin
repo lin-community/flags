@@ -2,9 +2,109 @@
 
 import expr
 
+struct FlagEntry {
+	defn: FlagDefinition
+	ruleVarNames: List[String]
+	rulesNeedAllVars: Bool
+}
+
+@Inline
+@NoGC
+fun IsRuleIdentStart(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+@Inline
+@NoGC
+fun IsRuleIdentCont(b: U8) -> Bool {
+	IsRuleIdentStart(b) || (b >= b'0' && b <= b'9')
+}
+
+/// Extracts all top-level variable names referenced by `exprSrc` into `out` (deduplicated).
+/// Returns `true` if conservative full-env fallback is needed (e.g. non-ASCII identifier).
+fun CollectRuleVarNames(exprSrc: String, out: List[String]) -> Bool {
+	let bs = exprSrc.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	var prevNonWs: U8 = 0u8
+	for i < n {
+		let b = bs[i]
+		if b == b'"' || b == b'\'' {
+			let q = b
+			i += 1
+			for i < n {
+				let c = bs[i]
+				if c == b'\\' {
+					i += 2
+				} else if c == q {
+					i += 1
+					break
+				} else {
+					i += 1
+				}
+			}
+			prevNonWs = q
+		} else if IsRuleIdentStart(b) {
+			let start = i
+			i += 1
+			for i < n && IsRuleIdentCont(bs[i]) {
+				i += 1
+			}
+			if prevNonWs != b'.' {
+				var look = i
+				for look < n && (bs[look] == b' ' || bs[look] == b'\t' || bs[look] == b'\r' || bs[look] == b'\n') {
+					look += 1
+				}
+				let isCall = look < n && bs[look] == b'('
+				if !isCall {
+					let name = exprSrc.Slice(start, i)
+					if name != "true" && name != "false" && name != "null" && name != "nil" &&
+							name != "in" && name != "and" && name != "or" && name != "not" {
+						if !ContainsString(out, name) {
+							out.Push(name)
+						}
+					}
+				}
+			}
+			prevNonWs = b'a'
+		} else if b >= 0x80u8 {
+			return true
+		} else {
+			if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+				prevNonWs = b
+			}
+			i += 1
+		}
+	}
+	false
+}
+
+/// Builds a minimal `expr.Env` containing only the variables referenced by a flag's rules,
+/// while strictly preserving canonical `key` / `env` spoof protection.
+fun BuildMinimalRuleEnv(ctx: EvalContext, varNames: List[String]) -> expr.Env {
+	let env: expr.Env = [:]
+	let n = varNames.Len()
+	var i: I64 = 0
+	for i < n {
+		let name = varNames[i]
+		if name == "key" {
+			env.Set("key", expr.ExprValue.Str(ctx.key))
+		} else if name == "env" {
+			env.Set("env", expr.ExprValue.Str(ctx.environment))
+		} else {
+			match ctx.attributes.Get(name) {
+				.Some(v) => env.Set(name, v.ToExprValue())
+				.None => {}
+			}
+		}
+		i += 1
+	}
+	env
+}
+
 /// In-memory deterministic feature flag engine.
 pub struct FlagEngine {
-	flags: Map[String, FlagDefinition]
+	flags: Map[String, FlagEntry]
 	limits: FlagLimits
 }
 
@@ -92,7 +192,10 @@ def FlagEngine {
 
 	/// Looks up a flag definition by key.
 	pub fun GetFlag(self, key: String) -> ?FlagDefinition {
-		self.flags.Get(key)
+		match self.flags.Get(key) {
+			.Some(entry) => .Some(entry.defn)
+			.None => .None
+		}
 	}
 
 	/// Validates, compiles all `expr` targeting rules, registers a flag, and verifies acyclicity.
@@ -144,6 +247,8 @@ def FlagEngine {
 			return .Err(FlagError.ForFlag(.LimitExceeded, defn.key, "exceeds maxRulesPerFlag"))
 		}
 		let compiledRules = List[TargetingRule].WithCapacity(defn.rules.Len())
+		let ruleVarNames: List[String] = []
+		var rulesNeedAllVars = false
 		var ri: I64 = 0
 		for ri < defn.rules.Len() {
 			let rule = defn.rules[ri]
@@ -181,6 +286,9 @@ def FlagEngine {
 				.Ok(p) => p
 				.Err(e) => return .Err(FlagError.ForFlag(.InvalidRule, defn.key, "rule '${rule.id}': ${e.ToString()}"))
 			}
+			if !rulesNeedAllVars && CollectRuleVarNames(rule.expression, ruleVarNames) {
+				rulesNeedAllVars = true
+			}
 			compiledRules.Push(TargetingRule{
 				id: rule.id
 				expression: rule.expression
@@ -210,8 +318,13 @@ def FlagEngine {
 			buckets: CloneBuckets(defn.buckets)
 			description: defn.description
 		}
+		let entry = FlagEntry{
+			defn: stored
+			ruleVarNames: ruleVarNames
+			rulesNeedAllVars: rulesNeedAllVars
+		}
 		let prev = self.flags.Get(defn.key)
-		self.flags.Set(defn.key, stored)
+		self.flags.Set(defn.key, entry)
 		match self.DetectCycles() {
 			.Ok(_) => .Ok(.())
 			.Err(e) => {
@@ -259,7 +372,7 @@ def FlagEngine {
 			return .Err(FlagError.ForFlag(.LimitExceeded, key, "prerequisite chain exceeds maxPrereqDepth"))
 		}
 		let defn = match self.flags.Get(key) {
-			.Some(d) => d
+			.Some(e) => e.defn
 			.None => return .Ok(0)
 		}
 		state.Set(key, 1)
@@ -298,40 +411,9 @@ def FlagEngine {
 
 	/// Evaluates a flag deterministically and returns the variant plus full audit reason.
 	pub fun Evaluate(self, flagKey: String, ctx: EvalContext) -> EvalResult {
-		let visiting: Map[String, Bool] = [:]
-		let env = ctx.ToExprEnv()
-		self.EvalInternal(flagKey, ctx, env, visiting, 0)
-	}
-
-	fun EvalInternal(
-		self,
-		flagKey: String,
-		ctx: EvalContext,
-		env: expr.Env,
-		visiting: Map[String, Bool],
-		depth: I64,
-	) -> EvalResult {
-		if depth > self.limits.maxPrereqDepth {
-			return EvalResult{
-				flagKey: flagKey
-				value: .Bool(false)
-				variantIndex: -1
-				reason: .ErrorFallback
-				detail: "prerequisite depth exceeded"
-			}
-		}
-		match visiting.Get(flagKey) {
-			.Some(true) => return EvalResult{
-				flagKey: flagKey
-				value: .Bool(false)
-				variantIndex: -1
-				reason: .ErrorFallback
-				detail: "prerequisite cycle detected"
-			}
-			_ => {}
-		}
-		let defn = match self.flags.Get(flagKey) {
-			.Some(d) => d
+		var envOpt: ?expr.Env = .None
+		let entry = match self.flags.Get(flagKey) {
+			.Some(e) => e
 			.None => return EvalResult{
 				flagKey: flagKey
 				value: .Bool(false)
@@ -340,6 +422,27 @@ def FlagEngine {
 				detail: "flag not registered"
 			}
 		}
+		// Fast zero-overhead path when the flag has no prerequisites.
+		if entry.defn.prerequisites.Len() == 0 {
+			return self.EvalEntryNoPrereq(flagKey, entry, ctx, var envOpt, true)
+		}
+		var stack: Array[String, 32] = [
+			"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+			"", "", "", "", "", "", "", "", "", "",
+		]
+		var extraVisiting: ?Map[String, Bool] = .None
+		self.EvalInternal(flagKey, ctx, var envOpt, var stack, var extraVisiting, 0)
+	}
+
+	fun EvalEntryNoPrereq(
+		self,
+		flagKey: String,
+		entry: FlagEntry,
+		ctx: EvalContext,
+		var envOpt: ?expr.Env,
+		allowMinimalEnv: Bool,
+	) -> EvalResult {
+		let defn = entry.defn
 		if !defn.enabled {
 			return EvalResult{
 				flagKey: flagKey
@@ -348,27 +451,8 @@ def FlagEngine {
 				reason: .Disabled
 			}
 		}
-		// Prerequisite checks
-		visiting.Set(flagKey, true)
-		var pi: I64 = 0
-		for pi < defn.prerequisites.Len() {
-			let prereq = defn.prerequisites[pi]
-			let pr = self.EvalInternal(prereq.flagKey, ctx, env, visiting, depth + 1)
-			if pr.reason == .FlagNotFound || pr.reason == .ErrorFallback || !pr.value.Equals(prereq.expected) {
-				visiting.Set(flagKey, false)
-				return EvalResult{
-					flagKey: flagKey
-					value: defn.variants[defn.offVariant]
-					variantIndex: defn.offVariant
-					reason: .PrerequisiteFailed
-					detail: "prerequisite '${prereq.flagKey}' expected ${prereq.expected.ToString()}, got ${pr.value.ToString()}"
-				}
-			}
-			pi += 1
-		}
-		visiting.Set(flagKey, false)
 		// Denylist takes highest targeting priority.
-		if ContainsString(defn.denylist, ctx.key) {
+		if defn.denylist.Len() > 0 && ContainsString(defn.denylist, ctx.key) {
 			return EvalResult{
 				flagKey: flagKey
 				value: defn.variants[defn.denyVariant]
@@ -377,7 +461,7 @@ def FlagEngine {
 			}
 		}
 		// Allowlist takes priority over targeting rules and rollouts.
-		if ContainsString(defn.allowlist, ctx.key) {
+		if defn.allowlist.Len() > 0 && ContainsString(defn.allowlist, ctx.key) {
 			return EvalResult{
 				flagKey: flagKey
 				value: defn.variants[defn.allowVariant]
@@ -386,68 +470,84 @@ def FlagEngine {
 			}
 		}
 		// Ordered targeting rules evaluated with `expr`.
-		var ri: I64 = 0
-		for ri < defn.rules.Len() {
-			let rule = defn.rules[ri]
-			let matched = match rule.program {
-				.Some(prog) => match prog.Eval(env) {
-					.Ok(v) => match v {
-						.Bool(b) => b
-						_ => false
-					}
-					.Err(_) => false
-				}
-				.None => false
-			}
-			if matched {
-				if rule.buckets.Len() > 0 {
-					let salt = if rule.rolloutSalt.Len() > 0 {
-						rule.rolloutSalt
+		let ruleCount = defn.rules.Len()
+		if ruleCount > 0 {
+			let env = match envOpt {
+				.Some(e) => e
+				.None => {
+					let built = if allowMinimalEnv && !entry.rulesNeedAllVars {
+						BuildMinimalRuleEnv(ctx, entry.ruleVarNames)
 					} else {
-						rule.id
+						let full = ctx.ToExprEnv()
+						envOpt = .Some(full)
+						full
 					}
-					let choice = SelectWeightedBucket(flagKey, salt, ctx.key, rule.buckets)
-					if choice.variantIndex >= 0 && choice.variantIndex < defn.variants.Len() {
+					built
+				}
+			}
+			var ri: I64 = 0
+			for ri < ruleCount {
+				let rule = defn.rules[ri]
+				let matched = match rule.program {
+					.Some(prog) => match prog.Eval(env) {
+						.Ok(v) => match v {
+							.Bool(b) => b
+							_ => false
+						}
+						.Err(_) => false
+					}
+					.None => false
+				}
+				if matched {
+					if rule.buckets.Len() > 0 {
+						let salt = if rule.rolloutSalt.Len() > 0 {
+							rule.rolloutSalt
+						} else {
+							rule.id
+						}
+						let choice = SelectWeightedBucket(flagKey, salt, ctx.key, rule.buckets)
+						if choice.variantIndex >= 0 && choice.variantIndex < defn.variants.Len() {
+							return EvalResult{
+								flagKey: flagKey
+								value: defn.variants[choice.variantIndex]
+								variantIndex: choice.variantIndex
+								reason: .Rollout
+								ruleId: rule.id
+								bucket: choice.bucket
+							}
+						}
+					} else if rule.rolloutPct >= 0 {
+						let salt = if rule.rolloutSalt.Len() > 0 {
+							rule.rolloutSalt
+						} else {
+							rule.id
+						}
+						let dec = EvalPercentageRollout(flagKey, salt, ctx.key, rule.rolloutPct)
+						let chosen = if dec.matched {
+							rule.variantIndex
+						} else {
+							defn.defaultVariant
+						}
 						return EvalResult{
 							flagKey: flagKey
-							value: defn.variants[choice.variantIndex]
-							variantIndex: choice.variantIndex
-							reason: .Rollout
+							value: defn.variants[chosen]
+							variantIndex: chosen
+							reason: if dec.matched { .Rollout } else { .RuleMatch }
 							ruleId: rule.id
-							bucket: choice.bucket
+							bucket: dec.bucket
+						}
+					} else {
+						return EvalResult{
+							flagKey: flagKey
+							value: defn.variants[rule.variantIndex]
+							variantIndex: rule.variantIndex
+							reason: .RuleMatch
+							ruleId: rule.id
 						}
 					}
-				} else if rule.rolloutPct >= 0 {
-					let salt = if rule.rolloutSalt.Len() > 0 {
-						rule.rolloutSalt
-					} else {
-						rule.id
-					}
-					let dec = EvalPercentageRollout(flagKey, salt, ctx.key, rule.rolloutPct)
-					let chosen = if dec.matched {
-						rule.variantIndex
-					} else {
-						defn.defaultVariant
-					}
-					return EvalResult{
-						flagKey: flagKey
-						value: defn.variants[chosen]
-						variantIndex: chosen
-						reason: if dec.matched { .Rollout } else { .RuleMatch }
-						ruleId: rule.id
-						bucket: dec.bucket
-					}
-				} else {
-					return EvalResult{
-						flagKey: flagKey
-						value: defn.variants[rule.variantIndex]
-						variantIndex: rule.variantIndex
-						reason: .RuleMatch
-						ruleId: rule.id
-					}
 				}
+				ri += 1
 			}
-			ri += 1
 		}
 		// Flag-level weighted A/B/n buckets.
 		if defn.buckets.Len() > 0 {
@@ -494,6 +594,112 @@ def FlagEngine {
 			variantIndex: defn.defaultVariant
 			reason: .Default
 		}
+	}
+
+	fun EvalInternal(
+		self,
+		flagKey: String,
+		ctx: EvalContext,
+		var envOpt: ?expr.Env,
+		var stack: Array[String, 32],
+		var extraVisiting: ?Map[String, Bool],
+		depth: I64,
+	) -> EvalResult {
+		if depth > self.limits.maxPrereqDepth {
+			return EvalResult{
+				flagKey: flagKey
+				value: .Bool(false)
+				variantIndex: -1
+				reason: .ErrorFallback
+				detail: "prerequisite depth exceeded"
+			}
+		}
+		let stackLim = if depth < 32 { depth } else { 32 }
+		var si: I64 = 0
+		for si < stackLim {
+			if stack[si] == flagKey {
+				return EvalResult{
+					flagKey: flagKey
+					value: .Bool(false)
+					variantIndex: -1
+					reason: .ErrorFallback
+					detail: "prerequisite cycle detected"
+				}
+			}
+			si += 1
+		}
+		if let .Some(ev) = extraVisiting {
+			match ev.Get(flagKey) {
+				.Some(true) => return EvalResult{
+					flagKey: flagKey
+					value: .Bool(false)
+					variantIndex: -1
+					reason: .ErrorFallback
+					detail: "prerequisite cycle detected"
+				}
+				_ => {}
+			}
+		}
+		let entry = match self.flags.Get(flagKey) {
+			.Some(e) => e
+			.None => return EvalResult{
+				flagKey: flagKey
+				value: .Bool(false)
+				variantIndex: -1
+				reason: .FlagNotFound
+				detail: "flag not registered"
+			}
+		}
+		let defn = entry.defn
+		if !defn.enabled {
+			return EvalResult{
+				flagKey: flagKey
+				value: defn.variants[defn.offVariant]
+				variantIndex: defn.offVariant
+				reason: .Disabled
+			}
+		}
+		// Prerequisite checks
+		if defn.prerequisites.Len() > 0 {
+			if depth < 32 {
+				stack[depth] = flagKey
+			} else {
+				match extraVisiting {
+					.Some(ev) => ev.Set(flagKey, true)
+					.None => {
+						let ev: Map[String, Bool] = [:]
+						ev.Set(flagKey, true)
+						extraVisiting = .Some(ev)
+					}
+				}
+			}
+			var pi: I64 = 0
+			for pi < defn.prerequisites.Len() {
+				let prereq = defn.prerequisites[pi]
+				let pr = self.EvalInternal(prereq.flagKey, ctx, var envOpt, var stack, var extraVisiting, depth + 1)
+				if pr.reason == .FlagNotFound || pr.reason == .ErrorFallback || !pr.value.Equals(prereq.expected) {
+					if depth >= 32 {
+						if let .Some(ev) = extraVisiting {
+							ev.Set(flagKey, false)
+						}
+					}
+					return EvalResult{
+						flagKey: flagKey
+						value: defn.variants[defn.offVariant]
+						variantIndex: defn.offVariant
+						reason: .PrerequisiteFailed
+						detail: "prerequisite '${prereq.flagKey}' expected ${prereq.expected.ToString()}, got ${pr.value.ToString()}"
+					}
+				}
+				pi += 1
+			}
+			if depth >= 32 {
+				if let .Some(ev) = extraVisiting {
+					ev.Set(flagKey, false)
+				}
+			}
+		}
+		self.EvalEntryNoPrereq(flagKey, entry, ctx, var envOpt, false)
 	}
 
 	/// Evaluates a boolean flag with fallback `defaultVal`.
@@ -564,14 +770,18 @@ def FlagEngine {
 	/// Evaluates every registered flag for `ctx` and returns a map of audited results.
 	pub fun EvaluateAll(self, ctx: EvalContext) -> Map[String, EvalResult] {
 		let out: Map[String, EvalResult] = [:]
-		let env = ctx.ToExprEnv()
+		var envOpt: ?expr.Env = .None
 		let keys = self.flags.Keys()
 		keys.Sort()
+		var stack: Array[String, 32] = [
+			"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+			"", "", "", "", "", "", "", "", "", "",
+		]
+		var extraVisiting: ?Map[String, Bool] = .None
 		var i: I64 = 0
 		for i < keys.Len() {
 			let k = keys[i]
-			let visiting: Map[String, Bool] = [:]
-			out.Set(k, self.EvalInternal(k, ctx, env, visiting, 0))
+			out.Set(k, self.EvalInternal(k, ctx, var envOpt, var stack, var extraVisiting, 0))
 			i += 1
 		}
 		out

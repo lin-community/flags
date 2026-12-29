@@ -6,29 +6,67 @@ import bytes
 /// Basis-point scale used for sticky rollout percentages (`10000` = `100.00%`).
 pub const BUCKET_SCALE: I64 = 10000
 
+@Inline
+@NoGC
+fun CopySliceAt(dst: Slice[U8], offset: I64, src: Slice[U8]) -> I64 {
+	let n = src.Len()
+	var i: I64 = 0
+	for i < n {
+		dst[offset + i] = src[i]
+		i += 1
+	}
+	offset + n
+}
+
+@Inline
+@NoGC
+fun DigestFirstU64Le(d: Array[U8, 32]) -> U64 {
+	(d[0] as U64) | ((d[1] as U64) << 8) | ((d[2] as U64) << 16) | ((d[3] as U64) << 24) |
+		((d[4] as U64) << 32) | ((d[5] as U64) << 40) | ((d[6] as U64) << 48) |
+		((d[7] as U64) << 56)
+}
+
 /// Computes a deterministic bucket index in `0..modulus` for `(flagKey, salt, subjectKey)` using BLAKE3.
 pub fun HashBucket(flagKey: String, salt: String, subjectKey: String, modulus: I64) -> I64 {
 	if modulus <= 0 {
 		return 0
 	}
-	let inputLen = flagKey.Len() + 1 + salt.Len() + 1 + subjectKey.Len()
-	let buf = List[U8].WithCapacity(inputLen)
-	bytes.AppendString(buf, flagKey)
-	buf.Push(0u8)
-	bytes.AppendString(buf, salt)
-	buf.Push(0u8)
-	bytes.AppendString(buf, subjectKey)
-	let digest = blake3.Hash(buf.AsSlice())
-	let digestList = List[U8].WithCapacity(8)
-	var i: I64 = 0
-	for i < 8 {
-		digestList.Push(digest[i])
-		i += 1
+	let fkBs = flagKey.Bytes()
+	let saltBs = salt.Bytes()
+	let subBs = subjectKey.Bytes()
+	let inputLen = fkBs.Len() + 1 + saltBs.Len() + 1 + subBs.Len()
+	let digest = if inputLen <= 64 {
+		let stackBuf: Array[U8, 64] = Array.Zero()
+		let dst = stackBuf.AsSlice()
+		var pos = CopySliceAt(dst, 0, fkBs)
+		dst[pos] = 0u8
+		pos += 1
+		pos = CopySliceAt(dst, pos, saltBs)
+		dst[pos] = 0u8
+		pos += 1
+		_ = CopySliceAt(dst, pos, subBs)
+		blake3.Hash(dst[0..inputLen])
+	} else if inputLen <= 256 {
+		let stackBuf: Array[U8, 256] = Array.Zero()
+		let dst = stackBuf.AsSlice()
+		var pos = CopySliceAt(dst, 0, fkBs)
+		dst[pos] = 0u8
+		pos += 1
+		pos = CopySliceAt(dst, pos, saltBs)
+		dst[pos] = 0u8
+		pos += 1
+		_ = CopySliceAt(dst, pos, subBs)
+		blake3.Hash(dst[0..inputLen])
+	} else {
+		let buf = List[U8].WithCapacity(inputLen)
+		bytes.AppendString(buf, flagKey)
+		buf.Push(0u8)
+		bytes.AppendString(buf, salt)
+		buf.Push(0u8)
+		bytes.AppendString(buf, subjectKey)
+		blake3.Hash(buf.AsSlice())
 	}
-	let raw = match bytes.ReadU64LeSlice(digestList.AsSlice(), 0) {
-		.Ok(v) => v
-		.Err(_) => 0u64
-	}
+	let raw = DigestFirstU64Le(digest)
 	(raw % modulus as U64) as I64
 }
 

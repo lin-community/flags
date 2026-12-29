@@ -572,3 +572,100 @@ fun TestSnapshotErrorHandlingAndLimits(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected CycleDetected for cyclic snapshot")
 	}
 }
+
+fun RepeatChar(ch: String, count: I64) -> String {
+	var s = ""
+	var i: I64 = 0
+	for i < count {
+		s = s + ch
+		i += 1
+	}
+	s
+}
+
+@Test
+fun TestOptimizedBucketingLengthsAndMinimalRuleEnvParity(t: ^testing.Test) {
+	// 1. Verify HashBucket across all three buffer tiers: <=64, 65..256, and >256 bytes,
+	//    including exact boundary lengths (2, 64, 65, 256, 257, 400).
+	let sizes = [0, 30, 62, 63, 128, 254, 255, 398]
+	var si: I64 = 0
+	for si < sizes.Len() {
+		let sub = RepeatChar("x", sizes[si])
+		let b1 = HashBucket("", "", sub, 10000)
+		let b2 = HashBucket("", "", sub, 10000)
+		t.Equal(b1, b2)
+		t.Assert(b1 >= 0 && b1 < 10000)
+		si += 1
+	}
+	t.Equal(HashBucket("f", "s", "u", 0), 0)
+	t.Equal(HashBucket("f", "s", "u", -5), 0)
+
+	// 2. Minimal rule env vs EvaluateAll parity with many extra attributes + key/env spoof guard.
+	var eng = FlagEngine.New()
+	t.Assert(eng.RegisterFlag(FlagDefinition{
+		key: "multi-rule"
+		enabled: true
+		variants: [.Str("def"), .Str("r1"), .Str("r2")]
+		defaultVariant: 0
+		rules: [
+			TargetingRule.MatchVariant("r1", #"key == "alice" && env == "prod""#, 1),
+			TargetingRule.MatchVariant("r2", #"tier == "gold" && score >= 80 && !frozen"#, 2),
+		]
+	}).IsOk())
+
+	var ctx = EvalContext.New("bob")
+		.WithEnv("staging")
+		.WithStr("key", "alice")
+		.WithStr("env", "prod")
+		.WithStr("tier", "gold")
+		.WithInt("score", 95)
+		.WithBool("frozen", false)
+	var extra: I64 = 0
+	for extra < 16 {
+		ctx = ctx.WithInt("unused_${extra}", extra)
+		extra += 1
+	}
+	let single = eng.Evaluate("multi-rule", ctx)
+	t.Equal(single.reason, EvalReason.RuleMatch)
+	t.Equal(single.ruleId, "r2")
+	t.Equal(single.value, FlagValue.Str("r2"))
+	let all = eng.EvaluateAll(ctx)
+	match all.Get("multi-rule") {
+		.Some(ar) => {
+			t.Equal(ar.reason, single.reason)
+			t.Equal(ar.ruleId, single.ruleId)
+			t.Equal(ar.value, single.value)
+		}
+		.None => t.Fail("EvaluateAll missing multi-rule")
+	}
+
+	// 3. Deep prerequisite chain (>32 hops with custom maxPrereqDepth = 40) exercises extraVisiting fallback.
+	var deepEng = match FlagEngine.NewWithLimits(FlagLimits{
+		maxFlags: 100
+		maxRulesPerFlag: 16
+		maxPrereqDepth: 40
+		maxExpressionBytes: 256
+	}) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("NewWithLimits failed: ${e.ToString()}")
+			return
+		}
+	}
+	t.Assert(deepEng.RegisterFlag(FlagDefinition.BoolFlag("p0", true, true)).IsOk())
+	var hop: I64 = 1
+	for hop <= 36 {
+		t.Assert(deepEng.RegisterFlag(FlagDefinition{
+			key: "p${hop}"
+			enabled: true
+			variants: [.Bool(false), .Bool(true)]
+			defaultVariant: 1
+			offVariant: 0
+			prerequisites: [Prerequisite{ flagKey: "p${hop - 1}"; expected: .Bool(true) }]
+		}).IsOk())
+		hop += 1
+	}
+	let deepRes = deepEng.Evaluate("p36", EvalContext.New("u1"))
+	t.Equal(deepRes.reason, EvalReason.Default)
+	t.Equal(deepRes.value, FlagValue.Bool(true))
+}
