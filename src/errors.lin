@@ -1,6 +1,6 @@
-//! Structured error types for `feature-flag`.
+//! Structured error types for `flags`.
 
-/// Classification of feature-flag configuration, validation, and evaluation errors.
+/// Classification of flags configuration, validation, and evaluation errors.
 pub enum FlagErrorKind {
 	InvalidDefinition
 	InvalidVariant
@@ -27,7 +27,7 @@ def FlagErrorKind: ToString {
 	}
 }
 
-/// Structured error returned by `feature-flag` registration, compilation, and snapshot APIs.
+/// Structured error returned by `flags` registration, compilation, and snapshot APIs.
 pub struct FlagError {
 	pub kind: FlagErrorKind
 	pub flagKey: String = ""
@@ -51,8 +51,8 @@ def FlagError {
 def FlagError: ToString {
 	pub fun ToString(self) -> String {
 		if self.flagKey.Len() > 0 {
-			return "feature-flag: ${self.flagKey}: ${self.kind.ToString()}: ${self.message}"
+			return "flags: ${self.flagKey}: ${self.kind.ToString()}: ${self.message}"
 		}
-		"feature-flag: ${self.kind.ToString()}: ${self.message}"
+		"flags: ${self.kind.ToString()}: ${self.message}"
 	}
 }

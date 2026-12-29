@@ -1,8 +1,8 @@
-//! Deterministic feature-flag evaluation engine with `expr` targeting and prerequisite cycle detection.
+//! Deterministic feature flag evaluation engine with `expr` targeting and prerequisite cycle detection.
 
 import expr
 
-/// In-memory deterministic feature-flag engine.
+/// In-memory deterministic feature flag engine.
 pub struct FlagEngine {
 	flags: Map[String, FlagDefinition]
 	limits: FlagLimits

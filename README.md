@@ -1,8 +1,8 @@
-# feature-flag
+# flags
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin deterministic feature-flag evaluation engine with `expr` attribute targeting, `blake3` consistent sticky percentage and A/B/n rollouts, prerequisite cycle detection, `config` snapshot loading (JSON/TOML/YAML), and structured evaluation audit reasons.
+Pure-Lin deterministic feature flag evaluation engine with `expr` attribute targeting, `blake3` consistent sticky percentage and A/B/n rollouts, prerequisite cycle detection, `config` snapshot loading (JSON/TOML/YAML), and structured evaluation audit reasons.
 
 ## Dependencies
 
@@ -15,7 +15,7 @@ Pure-Lin deterministic feature-flag evaluation engine with `expr` attribute targ
 
 ```toml
 [dependencies]
-"lin-community/feature-flag" = "0.1.0"
+"lin-community/flags" = "0.1.0"
 ```
 
 Requires Lin `>=0.22.0`.

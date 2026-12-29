@@ -1,4 +1,4 @@
-# feature-flag
+# flags
 
 [English](README.md) | 简体中文
 
@@ -15,7 +15,7 @@
 
 ```toml
 [dependencies]
-"lin-community/feature-flag" = "0.1.0"
+"lin-community/flags" = "0.1.0"
 ```
 
 需要 Lin `>=0.22.0`。
