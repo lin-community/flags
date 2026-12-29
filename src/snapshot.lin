@@ -1,0 +1,272 @@
+//! Snapshot loading powered by `config` (JSON, TOML, YAML, or pre-built `config.Config`).
+
+@file:When(BuildTarget.HAS_FS)
+
+import config
+
+fun ToFlagValue(v: config.ConfigValue) -> FlagValue ! FlagError {
+	match v {
+		.Bool(b) => .Ok(.Bool(b))
+		.Int(n) => .Ok(.Int(n))
+		.Float(f) => .Ok(.Float(f))
+		.Str(s) => .Ok(.Str(s))
+		.Map(m) => {
+			match m.Get("json") {
+				.Some(jv) => match jv {
+					.Str(js) => .Ok(.Json(js))
+					_ => .Err(FlagError.New(.SnapshotParseError, "'json' variant wrapper must hold a string"))
+				}
+				.None => .Err(FlagError.New(.SnapshotParseError, "unsupported map value in flag variant"))
+			}
+		}
+		_ => .Err(FlagError.New(.SnapshotParseError, "unsupported value type in flag definition"))
+	}
+}
+
+fun ReadStringList(m: Map[String, config.ConfigValue], key: String) -> List[String] ! FlagError {
+	let out: List[String] = []
+	let raw = match m.Get(key) {
+		.Some(v) => v
+		.None => return .Ok(out)
+	}
+	match raw {
+		.List(items) => {
+			var i: I64 = 0
+			for i < items.Len() {
+				match items[i] {
+					.Str(s) => out.Push(s)
+					_ => return .Err(FlagError.New(.SnapshotParseError, "field '${key}' must contain strings"))
+				}
+				i += 1
+			}
+			.Ok(out)
+		}
+		_ => .Err(FlagError.New(.SnapshotParseError, "field '${key}' must be a list"))
+	}
+}
+
+fun ReadI64Or(m: Map[String, config.ConfigValue], key: String, fallback: I64) -> I64 ! FlagError {
+	match m.Get(key) {
+		.None => .Ok(fallback)
+		.Some(v) => match v {
+			.Int(n) => .Ok(n)
+			_ => .Err(FlagError.New(.SnapshotParseError, "field '${key}' must be an integer"))
+		}
+	}
+}
+
+fun ReadBoolOr(m: Map[String, config.ConfigValue], key: String, fallback: Bool) -> Bool ! FlagError {
+	match m.Get(key) {
+		.None => .Ok(fallback)
+		.Some(v) => match v {
+			.Bool(b) => .Ok(b)
+			_ => .Err(FlagError.New(.SnapshotParseError, "field '${key}' must be a boolean"))
+		}
+	}
+}
+
+fun ReadStrOr(m: Map[String, config.ConfigValue], key: String, fallback: String) -> String ! FlagError {
+	match m.Get(key) {
+		.None => .Ok(fallback)
+		.Some(v) => match v {
+			.Str(s) => .Ok(s)
+			_ => .Err(FlagError.New(.SnapshotParseError, "field '${key}' must be a string"))
+		}
+	}
+}
+
+fun ReadBuckets(m: Map[String, config.ConfigValue]) -> List[RolloutBucket] ! FlagError {
+	let out: List[RolloutBucket] = []
+	let raw = match m.Get("buckets") {
+		.Some(v) => v
+		.None => return .Ok(out)
+	}
+	match raw {
+		.List(items) => {
+			var i: I64 = 0
+			for i < items.Len() {
+				match items[i] {
+					.Map(bm) => {
+						let variant = try ReadI64Or(bm, "variant", -1)
+						let weight = try ReadI64Or(bm, "weight", 0)
+						out.Push(RolloutBucket{ variantIndex: variant; weight: weight })
+					}
+					_ => return .Err(FlagError.New(.SnapshotParseError, "bucket entry must be a map"))
+				}
+				i += 1
+			}
+			.Ok(out)
+		}
+		_ => .Err(FlagError.New(.SnapshotParseError, "field 'buckets' must be a list"))
+	}
+}
+
+fun ParseFlagMap(flagKey: String, m: Map[String, config.ConfigValue]) -> FlagDefinition ! FlagError {
+	let enabled = try ReadBoolOr(m, "enabled", true)
+	let description = try ReadStrOr(m, "description", "")
+	let variants: List[FlagValue] = []
+	match m.Get("variants") {
+		.Some(rv) => match rv {
+			.List(items) => {
+				var i: I64 = 0
+				for i < items.Len() {
+					variants.Push(try ToFlagValue(items[i]))
+					i += 1
+				}
+			}
+			_ => return .Err(FlagError.ForFlag(.SnapshotParseError, flagKey, "field 'variants' must be a list"))
+		}
+		.None => {
+			variants.Push(.Bool(false))
+			variants.Push(.Bool(true))
+		}
+	}
+	let defaultVariant = try ReadI64Or(m, "defaultVariant", 0)
+	let offVariant = try ReadI64Or(m, "offVariant", 0)
+	let allowVariant = try ReadI64Or(m, "allowVariant", if variants.Len() > 1 { 1 } else { 0 })
+	let denyVariant = try ReadI64Or(m, "denyVariant", 0)
+	let rolloutPct = try ReadI64Or(m, "rolloutPct", -1)
+	let rolloutVariant = try ReadI64Or(m, "rolloutVariant", if variants.Len() > 1 { 1 } else { 0 })
+	let rolloutSalt = try ReadStrOr(m, "rolloutSalt", "")
+	let allowlist = try ReadStringList(m, "allowlist")
+	let denylist = try ReadStringList(m, "denylist")
+	let buckets = try ReadBuckets(m)
+	let prerequisites: List[Prerequisite] = []
+	match m.Get("prerequisites") {
+		.Some(pv) => match pv {
+			.List(items) => {
+				var i: I64 = 0
+				for i < items.Len() {
+					match items[i] {
+						.Map(pm) => {
+							let pKey = try ReadStrOr(pm, "flag", "")
+							if pKey.Len() == 0 {
+								return .Err(FlagError.ForFlag(.SnapshotParseError, flagKey, "prerequisite requires 'flag'"))
+							}
+							let expectedRaw = match pm.Get("expected") {
+								.Some(ev) => ev
+								.None => config.ConfigValue.Bool(true)
+							}
+							let expected = try ToFlagValue(expectedRaw)
+							prerequisites.Push(Prerequisite{ flagKey: pKey; expected: expected })
+						}
+						_ => return .Err(FlagError.ForFlag(.SnapshotParseError, flagKey, "prerequisite entry must be a map"))
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(FlagError.ForFlag(.SnapshotParseError, flagKey, "field 'prerequisites' must be a list"))
+		}
+		.None => {}
+	}
+	let rules: List[TargetingRule] = []
+	match m.Get("rules") {
+		.Some(rv) => match rv {
+			.List(items) => {
+				var i: I64 = 0
+				for i < items.Len() {
+					match items[i] {
+						.Map(rm) => {
+							let id = try ReadStrOr(rm, "id", "rule-${i}")
+							let expression = try ReadStrOr(rm, "expr", "")
+							let variant = try ReadI64Or(rm, "variant", -1)
+							let rPct = try ReadI64Or(rm, "rolloutPct", -1)
+							let rSalt = try ReadStrOr(rm, "rolloutSalt", "")
+							let rBuckets = try ReadBuckets(rm)
+							rules.Push(TargetingRule{
+								id: id
+								expression: expression
+								variantIndex: variant
+								rolloutPct: rPct
+								rolloutSalt: rSalt
+								buckets: rBuckets
+							})
+						}
+						_ => return .Err(FlagError.ForFlag(.SnapshotParseError, flagKey, "rule entry must be a map"))
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(FlagError.ForFlag(.SnapshotParseError, flagKey, "field 'rules' must be a list"))
+		}
+		.None => {}
+	}
+	.Ok(FlagDefinition{
+		key: flagKey
+		enabled: enabled
+		variants: variants
+		defaultVariant: defaultVariant
+		offVariant: offVariant
+		prerequisites: prerequisites
+		allowlist: allowlist
+		allowVariant: allowVariant
+		denylist: denylist
+		denyVariant: denyVariant
+		rules: rules
+		rolloutPct: rolloutPct
+		rolloutVariant: rolloutVariant
+		rolloutSalt: rolloutSalt
+		buckets: buckets
+		description: description
+	})
+}
+
+/// Loads all flags defined under the `"flags"` map of a `config.Config` snapshot.
+pub fun LoadSnapshotFromConfig(cfg: config.Config) -> FlagEngine ! FlagError {
+	var engine = FlagEngine.New()
+	let flagsNode = match cfg.Get("flags") {
+		.Some(v) => v
+		.None => return .Err(FlagError.New(.SnapshotParseError, "snapshot missing top-level 'flags' map"))
+	}
+	match flagsNode {
+		.Map(m) => {
+			let keys = m.Keys()
+			keys.Sort()
+			var i: I64 = 0
+			for i < keys.Len() {
+				let k = keys[i]
+				let entry = match m.Get(k) {
+					.Some(v) => v
+					.None => continue
+				}
+				match entry {
+					.Map(fm) => {
+						let defn = try ParseFlagMap(k, fm)
+						try engine.RegisterFlag(defn)
+					}
+					_ => return .Err(FlagError.ForFlag(.SnapshotParseError, k, "flag entry must be a map"))
+				}
+				i += 1
+			}
+			.Ok(engine)
+		}
+		_ => .Err(FlagError.New(.SnapshotParseError, "top-level 'flags' must be a map"))
+	}
+}
+
+/// Loads a flag snapshot from JSON text via `config.ConfigBuilder`.
+pub fun LoadSnapshotJson(jsonSrc: String) -> FlagEngine ! FlagError {
+	let cfg = match config.ConfigBuilder.New().AddJson(jsonSrc).Build() {
+		.Ok(c) => c
+		.Err(e) => return .Err(FlagError.New(.SnapshotParseError, e.ToString()))
+	}
+	LoadSnapshotFromConfig(cfg)
+}
+
+/// Loads a flag snapshot from TOML text via `config.ConfigBuilder`.
+pub fun LoadSnapshotToml(tomlSrc: String) -> FlagEngine ! FlagError {
+	let cfg = match config.ConfigBuilder.New().AddToml(tomlSrc).Build() {
+		.Ok(c) => c
+		.Err(e) => return .Err(FlagError.New(.SnapshotParseError, e.ToString()))
+	}
+	LoadSnapshotFromConfig(cfg)
+}
+
+/// Loads a flag snapshot from YAML text via `config.ConfigBuilder`.
+pub fun LoadSnapshotYaml(yamlSrc: String) -> FlagEngine ! FlagError {
+	let cfg = match config.ConfigBuilder.New().AddYaml(yamlSrc).Build() {
+		.Ok(c) => c
+		.Err(e) => return .Err(FlagError.New(.SnapshotParseError, e.ToString()))
+	}
+	LoadSnapshotFromConfig(cfg)
+}

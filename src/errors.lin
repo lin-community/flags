@@ -1,0 +1,58 @@
+//! Structured error types for `feature-flag`.
+
+/// Classification of feature-flag configuration, validation, and evaluation errors.
+pub enum FlagErrorKind {
+	InvalidDefinition
+	InvalidVariant
+	InvalidRule
+	InvalidRollout
+	CycleDetected
+	DuplicateFlag
+	SnapshotParseError
+	LimitExceeded
+}
+
+def FlagErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidDefinition => "invalid flag definition"
+			.InvalidVariant => "invalid variant"
+			.InvalidRule => "invalid targeting rule"
+			.InvalidRollout => "invalid rollout configuration"
+			.CycleDetected => "prerequisite cycle detected"
+			.DuplicateFlag => "duplicate flag key"
+			.SnapshotParseError => "snapshot parse error"
+			.LimitExceeded => "limit exceeded"
+		}
+	}
+}
+
+/// Structured error returned by `feature-flag` registration, compilation, and snapshot APIs.
+pub struct FlagError {
+	pub kind: FlagErrorKind
+	pub flagKey: String = ""
+	pub message: String
+}
+
+def FlagError {
+	pub fun New(kind: FlagErrorKind, message: String) -> FlagError {
+		FlagError{ kind: kind; message: message }
+	}
+
+	pub fun ForFlag(kind: FlagErrorKind, flagKey: String, message: String) -> FlagError {
+		FlagError{ kind: kind; flagKey: flagKey; message: message }
+	}
+
+	pub fun Kind(self) -> FlagErrorKind {
+		self.kind
+	}
+}
+
+def FlagError: ToString {
+	pub fun ToString(self) -> String {
+		if self.flagKey.Len() > 0 {
+			return "feature-flag: ${self.flagKey}: ${self.kind.ToString()}: ${self.message}"
+		}
+		"feature-flag: ${self.kind.ToString()}: ${self.message}"
+	}
+}

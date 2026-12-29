@@ -1,0 +1,359 @@
+//! Core types for feature flags, evaluation context, rules, rollouts, and audit results.
+
+import expr
+
+/// Typed variant value returned by flag evaluation and stored in `EvalContext`.
+pub enum FlagValue {
+	Bool(Bool)
+	Str(String)
+	Int(I64)
+	Float(F64)
+	Json(String)
+}
+
+def FlagValue {
+	pub fun TypeName(self) -> String {
+		match self {
+			.Bool(_) => "bool"
+			.Str(_) => "string"
+			.Int(_) => "int"
+			.Float(_) => "float"
+			.Json(_) => "json"
+		}
+	}
+
+	pub fun AsBool(self) -> ?Bool {
+		match self {
+			.Bool(b) => .Some(b)
+			_ => .None
+		}
+	}
+
+	pub fun AsStr(self) -> ?String {
+		match self {
+			.Str(s) => .Some(s)
+			_ => .None
+		}
+	}
+
+	pub fun AsInt(self) -> ?I64 {
+		match self {
+			.Int(v) => .Some(v)
+			_ => .None
+		}
+	}
+
+	pub fun AsFloat(self) -> ?F64 {
+		match self {
+			.Float(v) => .Some(v)
+			.Int(v) => .Some(v as F64)
+			_ => .None
+		}
+	}
+
+	pub fun AsJson(self) -> ?String {
+		match self {
+			.Json(j) => .Some(j)
+			_ => .None
+		}
+	}
+
+	pub fun Equals(self, other: FlagValue) -> Bool {
+		match self {
+			.Bool(a) => match other {
+				.Bool(b) => a == b
+				_ => false
+			}
+			.Str(a) => match other {
+				.Str(b) => a == b
+				_ => false
+			}
+			.Int(a) => match other {
+				.Int(b) => a == b
+				_ => false
+			}
+			.Float(a) => match other {
+				.Float(b) => a == b
+				_ => false
+			}
+			.Json(a) => match other {
+				.Json(b) => a == b
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToExprValue(self) -> expr.ExprValue {
+		match self {
+			.Bool(b) => expr.ExprValue.Bool(b)
+			.Str(s) => expr.ExprValue.Str(s)
+			.Int(n) => expr.ExprValue.Int(n)
+			.Float(f) => expr.ExprValue.Float(f)
+			.Json(j) => expr.ExprValue.Str(j)
+		}
+	}
+}
+
+def FlagValue: Eq {
+	pub fun Eq(self, other: FlagValue) -> Bool {
+		self.Equals(other)
+	}
+}
+
+def FlagValue: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Bool(b) => if b { "true" } else { "false" }
+			.Str(s) => s
+			.Int(n) => n.ToString()
+			.Float(f) => f.ToString()
+			.Json(j) => j
+		}
+	}
+}
+
+/// Canonical audit reason explaining why a flag evaluation returned its variant.
+pub enum EvalReason {
+	Default
+	RuleMatch
+	Rollout
+	Allowlist
+	Denylist
+	PrerequisiteFailed
+	Disabled
+	FlagNotFound
+	ErrorFallback
+}
+
+def EvalReason {
+	pub fun Code(self) -> String {
+		match self {
+			.Default => "DEFAULT"
+			.RuleMatch => "RULE_MATCH"
+			.Rollout => "ROLLOUT"
+			.Allowlist => "ALLOWLIST"
+			.Denylist => "DENYLIST"
+			.PrerequisiteFailed => "PREREQUISITE_FAILED"
+			.Disabled => "DISABLED"
+			.FlagNotFound => "FLAG_NOT_FOUND"
+			.ErrorFallback => "ERROR_FALLBACK"
+		}
+	}
+}
+
+def EvalReason: ToString {
+	pub fun ToString(self) -> String {
+		self.Code()
+	}
+}
+
+def EvalReason: Eq {
+	pub fun Eq(self, other: EvalReason) -> Bool {
+		self.Code() == other.Code()
+	}
+}
+
+/// Hard safety limits enforced when loading and evaluating flags.
+pub struct FlagLimits {
+	pub maxFlags: I64 = 4096
+	pub maxRulesPerFlag: I64 = 256
+	pub maxPrereqDepth: I64 = 32
+	pub maxExpressionBytes: I64 = 4096
+}
+
+def FlagLimits {
+	pub fun Default() -> FlagLimits {
+		FlagLimits{}
+	}
+
+	pub fun Validate(self) -> Unit ! FlagError {
+		if self.maxFlags <= 0 || self.maxRulesPerFlag <= 0 || self.maxPrereqDepth <= 0 ||
+				self.maxExpressionBytes <= 0 {
+			return .Err(FlagError.New(.LimitExceeded, "all flag limits must be positive"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Evaluation subject and targeting attributes passed into `FlagEngine.Evaluate`.
+pub struct EvalContext {
+	pub key: String
+	pub environment: String = ""
+	pub attributes: Map[String, FlagValue] = [:]
+}
+
+def EvalContext {
+	pub fun New(key: String) -> EvalContext {
+		EvalContext{ key: key; environment: ""; attributes: [:] }
+	}
+
+	pub fun WithEnv(self, environment: String) -> EvalContext {
+		EvalContext{ key: self.key; environment: environment; attributes: self.attributes }
+	}
+
+	pub fun WithAttr(self, name: String, value: FlagValue) -> EvalContext {
+		self.attributes.Set(name, value)
+		EvalContext{
+			key: self.key
+			environment: self.environment
+			attributes: self.attributes
+		}
+	}
+
+	pub fun WithStr(self, name: String, value: String) -> EvalContext {
+		self.attributes.Set(name, .Str(value))
+		EvalContext{
+			key: self.key
+			environment: self.environment
+			attributes: self.attributes
+		}
+	}
+
+	pub fun WithInt(self, name: String, value: I64) -> EvalContext {
+		self.attributes.Set(name, .Int(value))
+		EvalContext{
+			key: self.key
+			environment: self.environment
+			attributes: self.attributes
+		}
+	}
+
+	pub fun WithFloat(self, name: String, value: F64) -> EvalContext {
+		self.attributes.Set(name, .Float(value))
+		EvalContext{
+			key: self.key
+			environment: self.environment
+			attributes: self.attributes
+		}
+	}
+
+	pub fun WithBool(self, name: String, value: Bool) -> EvalContext {
+		self.attributes.Set(name, .Bool(value))
+		EvalContext{
+			key: self.key
+			environment: self.environment
+			attributes: self.attributes
+		}
+	}
+
+	pub fun ToExprEnv(self) -> expr.Env {
+		let env: expr.Env = [:]
+		env.Set("key", expr.ExprValue.Str(self.key))
+		env.Set("env", expr.ExprValue.Str(self.environment))
+		let keys = self.attributes.Keys()
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			match self.attributes.Get(k) {
+				.Some(v) => env.Set(k, v.ToExprValue())
+				.None => {}
+			}
+			i += 1
+		}
+		env
+	}
+}
+
+/// Prerequisite flag condition that must evaluate equal to `expected`.
+pub struct Prerequisite {
+	pub flagKey: String
+	pub expected: FlagValue
+}
+
+/// Weighted rollout bucket for percentage or A/B/n traffic splits.
+/// Weights are expressed in basis points (`0..=10000`, where `100` = `1%`) or arbitrary positive weights.
+pub struct RolloutBucket {
+	pub variantIndex: I64
+	pub weight: I64
+}
+
+/// Targeting rule backed by a compiled `expr` boolean predicate.
+pub struct TargetingRule {
+	pub id: String
+	pub expression: String
+	pub variantIndex: I64 = -1
+	pub rolloutPct: I64 = -1
+	pub rolloutSalt: String = ""
+	pub buckets: List[RolloutBucket] = []
+	pub program: ?expr.Program = .None
+}
+
+def TargetingRule {
+	pub fun MatchVariant(id: String, expression: String, variantIndex: I64) -> TargetingRule {
+		TargetingRule{ id: id; expression: expression; variantIndex: variantIndex }
+	}
+
+	pub fun MatchRollout(
+		id: String,
+		expression: String,
+		variantIndex: I64,
+		rolloutPct: I64,
+		salt: String,
+	) -> TargetingRule {
+		TargetingRule{
+			id: id
+			expression: expression
+			variantIndex: variantIndex
+			rolloutPct: rolloutPct
+			rolloutSalt: salt
+		}
+	}
+
+	pub fun MatchBuckets(id: String, expression: String, buckets: List[RolloutBucket], salt: String) -> TargetingRule {
+		TargetingRule{
+			id: id
+			expression: expression
+			variantIndex: -1
+			rolloutPct: -1
+			rolloutSalt: salt
+			buckets: buckets
+		}
+	}
+}
+
+/// Full declarative definition of a single feature flag.
+pub struct FlagDefinition {
+	pub key: String
+	pub enabled: Bool = true
+	pub variants: List[FlagValue] = []
+	pub defaultVariant: I64 = 0
+	pub offVariant: I64 = 0
+	pub prerequisites: List[Prerequisite] = []
+	pub allowlist: List[String] = []
+	pub allowVariant: I64 = 0
+	pub denylist: List[String] = []
+	pub denyVariant: I64 = 0
+	pub rules: List[TargetingRule] = []
+	pub rolloutPct: I64 = -1
+	pub rolloutVariant: I64 = 0
+	pub rolloutSalt: String = ""
+	pub buckets: List[RolloutBucket] = []
+	pub description: String = ""
+}
+
+def FlagDefinition {
+	/// Creates a standard boolean flag where variant `0` is `false` and variant `1` is `true`.
+	pub fun BoolFlag(key: String, enabled: Bool, defaultOn: Bool) -> FlagDefinition {
+		FlagDefinition{
+			key: key
+			enabled: enabled
+			variants: [.Bool(false), .Bool(true)]
+			defaultVariant: if defaultOn { 1 } else { 0 }
+			offVariant: 0
+			allowVariant: 1
+			denyVariant: 0
+			rolloutVariant: 1
+		}
+	}
+}
+
+/// Audited result produced by `FlagEngine.Evaluate`.
+pub struct EvalResult {
+	pub flagKey: String
+	pub value: FlagValue
+	pub variantIndex: I64
+	pub reason: EvalReason
+	pub ruleId: String = ""
+	pub bucket: I64 = -1
+	pub detail: String = ""
+}

@@ -1,0 +1,101 @@
+//! Deterministic sticky percentage rollout and A/B bucketing powered by `blake3`.
+
+import blake3
+import bytes
+
+/// Basis-point scale used for sticky rollout percentages (`10000` = `100.00%`).
+pub const BUCKET_SCALE: I64 = 10000
+
+/// Computes a deterministic bucket index in `0..modulus` for `(flagKey, salt, subjectKey)` using BLAKE3.
+pub fun HashBucket(flagKey: String, salt: String, subjectKey: String, modulus: I64) -> I64 {
+	if modulus <= 0 {
+		return 0
+	}
+	let inputLen = flagKey.Len() + 1 + salt.Len() + 1 + subjectKey.Len()
+	let buf = List[U8].WithCapacity(inputLen)
+	bytes.AppendString(buf, flagKey)
+	buf.Push(0u8)
+	bytes.AppendString(buf, salt)
+	buf.Push(0u8)
+	bytes.AppendString(buf, subjectKey)
+	let digest = blake3.Hash(buf.AsSlice())
+	let digestList = List[U8].WithCapacity(8)
+	var i: I64 = 0
+	for i < 8 {
+		digestList.Push(digest[i])
+		i += 1
+	}
+	let raw = match bytes.ReadU64LeSlice(digestList.AsSlice(), 0) {
+		.Ok(v) => v
+		.Err(_) => 0u64
+	}
+	(raw % modulus as U64) as I64
+}
+
+/// Result of a percentage rollout evaluation.
+pub struct RolloutDecision {
+	pub matched: Bool
+	pub bucket: I64
+}
+
+/// Result of a weighted A/B/n bucket selection.
+pub struct BucketChoice {
+	pub variantIndex: I64
+	pub bucket: I64
+}
+
+/// Returns `RolloutDecision` for a percentage rollout in `0..=100`.
+/// Bucket values are in `0..10000`; monotonicity holds as `pct` increases.
+pub fun EvalPercentageRollout(flagKey: String, salt: String, subjectKey: String, pct: I64) -> RolloutDecision {
+	let clamped = if pct < 0 {
+		0
+	} else if pct > 100 {
+		100
+	} else {
+		pct
+	}
+	let bucket = HashBucket(flagKey, salt, subjectKey, BUCKET_SCALE)
+	let threshold = clamped * 100
+	RolloutDecision{ matched: bucket < threshold; bucket: bucket }
+}
+
+/// Selects a variant index from weighted A/B/n buckets using deterministic BLAKE3 hashing.
+/// Returns `variantIndex = -1, bucket = -1` if `buckets` is empty or total weight <= 0.
+pub fun SelectWeightedBucket(
+	flagKey: String,
+	salt: String,
+	subjectKey: String,
+	buckets: List[RolloutBucket],
+) -> BucketChoice {
+	if buckets.Len() == 0 {
+		return BucketChoice{ variantIndex: -1; bucket: -1 }
+	}
+	var totalWeight: I64 = 0
+	var i: I64 = 0
+	for i < buckets.Len() {
+		if buckets[i].weight > 0 {
+			totalWeight += buckets[i].weight
+		}
+		i += 1
+	}
+	if totalWeight <= 0 {
+		return BucketChoice{ variantIndex: -1; bucket: -1 }
+	}
+	let bucket = HashBucket(flagKey, salt, subjectKey, totalWeight)
+	var acc: I64 = 0
+	i = 0
+	for i < buckets.Len() {
+		let w = buckets[i].weight
+		if w > 0 {
+			acc += w
+			if bucket < acc {
+				return BucketChoice{ variantIndex: buckets[i].variantIndex; bucket: bucket }
+			}
+		}
+		i += 1
+	}
+	BucketChoice{
+		variantIndex: buckets[buckets.Len() - 1].variantIndex
+		bucket: bucket
+	}
+}

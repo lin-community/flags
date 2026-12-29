@@ -1,0 +1,44 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BuildBenchEngine() -> FlagEngine {
+	var eng = FlagEngine.New()
+	let f = FlagDefinition{
+		key: "bench-flag"
+		enabled: true
+		variants: [.Bool(false), .Bool(true)]
+		defaultVariant: 0
+		rules: [TargetingRule.MatchVariant("vip", #"tier == "gold" && country == "US""#, 1)]
+		rolloutPct: 50
+		rolloutVariant: 1
+		rolloutSalt: "bench-salt"
+	}
+	match eng.RegisterFlag(f) {
+		.Ok(_) => eng
+		.Err(_) => panic "bench setup failed"
+	}
+}
+
+@Bench
+fun BenchEvalRuleAndRollout(b: ^testing.Bench) {
+	let eng = BuildBenchEngine()
+	let ctx = EvalContext.New("user-42").WithStr("tier", "free").WithStr("country", "DE")
+	b.Iter { =>
+		let res = eng.Evaluate("bench-flag", ctx)
+		b.Keep(res.bucket)
+	}
+}
+
+@Bench
+fun BenchHashBucket1000(b: ^testing.Bench) {
+	b.Iter { =>
+		var acc: I64 = 0
+		var i: I64 = 0
+		for i < 1000 {
+			acc += HashBucket("bench-flag", "salt", "user-${i}", 10000)
+			i += 1
+		}
+		b.Keep(acc)
+	}
+}

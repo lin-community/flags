@@ -1,0 +1,14 @@
+[package]
+name = "feature-flag"
+version = "0.1.0"
+lin = ">=0.22.0"
+entry = "src"
+description = "Pure-Lin deterministic feature-flag engine with expr targeting rules, blake3 sticky percentage/A-B rollouts, prerequisite cycle detection, config snapshots, and full audit reasons."
+description_zh = "纯 Lin 确定性特性开关引擎：集成 expr 属性规则求值、blake3 一致性百分比/AB 分桶、前置依赖环检测、config 快照加载与完整求值审计原因。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/expr" = "^0.1.2"
+"lin-community/blake3" = "^0.1.1"
+"lin-community/config" = "^0.1.0"
+"lin-community/bytes" = "^0.3.6"

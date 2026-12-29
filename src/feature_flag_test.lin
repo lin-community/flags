@@ -1,0 +1,284 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestVariantsAndDefaults(t: ^testing.Test) {
+	var eng = FlagEngine.New()
+	t.Assert(eng.RegisterFlag(FlagDefinition.BoolFlag("dark-mode", true, true)).IsOk())
+	t.Assert(eng.RegisterFlag(FlagDefinition{
+		key: "greeting"
+		enabled: true
+		variants: [.Str("hello"), .Str("hola")]
+		defaultVariant: 0
+	}).IsOk())
+	t.Assert(eng.RegisterFlag(FlagDefinition{
+		key: "max-retries"
+		enabled: true
+		variants: [.Int(3), .Int(5)]
+		defaultVariant: 1
+	}).IsOk())
+	t.Assert(eng.RegisterFlag(FlagDefinition{
+		key: "theme-cfg"
+		enabled: true
+		variants: [.Json(#"{"accent":"cyan"}"#), .Json(#"{"accent":"amber"}"#)]
+		defaultVariant: 0
+	}).IsOk())
+	let ctx = EvalContext.New("user-1")
+	let resBool = eng.Evaluate("dark-mode", ctx)
+	t.Equal(resBool.reason, EvalReason.Default)
+	t.Equal(eng.EvaluateBool("dark-mode", ctx, false), true)
+	t.Equal(eng.EvaluateStr("greeting", ctx, ""), "hello")
+	t.Equal(eng.EvaluateInt("max-retries", ctx, 0), 5)
+	t.Equal(eng.EvaluateJson("theme-cfg", ctx, "{}"), #"{"accent":"cyan"}"#)
+	let missing = eng.Evaluate("non-existent", ctx)
+	t.Equal(missing.reason, EvalReason.FlagNotFound)
+	t.Equal(eng.EvaluateBool("non-existent", ctx, true), true)
+}
+
+@Test
+fun TestDisabledAllowDenyPriority(t: ^testing.Test) {
+	var eng = FlagEngine.New()
+	let f = FlagDefinition{
+		key: "beta-ui"
+		enabled: true
+		variants: [.Bool(false), .Bool(true)]
+		defaultVariant: 0
+		offVariant: 0
+		allowlist: ["vip-1", "blocked-vip"]
+		allowVariant: 1
+		denylist: ["blocked-vip"]
+		denyVariant: 0
+		rules: [TargetingRule.MatchVariant("r1", #"plan == "pro""#, 1)]
+	}
+	t.Assert(eng.RegisterFlag(f).IsOk())
+	let rDeny = eng.Evaluate("beta-ui", EvalContext.New("blocked-vip").WithStr("plan", "pro"))
+	t.Equal(rDeny.reason, EvalReason.Denylist)
+	t.Equal(rDeny.value, FlagValue.Bool(false))
+	let rAllow = eng.Evaluate("beta-ui", EvalContext.New("vip-1"))
+	t.Equal(rAllow.reason, EvalReason.Allowlist)
+	t.Equal(rAllow.value, FlagValue.Bool(true))
+	let rRule = eng.Evaluate("beta-ui", EvalContext.New("u-99").WithStr("plan", "pro"))
+	t.Equal(rRule.reason, EvalReason.RuleMatch)
+	t.Equal(rRule.ruleId, "r1")
+	t.Equal(rRule.value, FlagValue.Bool(true))
+	t.Assert(eng.RegisterFlag(FlagDefinition.BoolFlag("off-flag", false, true)).IsOk())
+	let rOff = eng.Evaluate("off-flag", EvalContext.New("vip-1"))
+	t.Equal(rOff.reason, EvalReason.Disabled)
+	t.Equal(rOff.value, FlagValue.Bool(false))
+}
+
+@Test
+fun TestPrerequisitesAndCycleDetection(t: ^testing.Test) {
+	var eng = FlagEngine.New()
+	t.Assert(eng.RegisterFlag(FlagDefinition.BoolFlag("parent", true, false)).IsOk())
+	let child = FlagDefinition{
+		key: "child"
+		enabled: true
+		variants: [.Bool(false), .Bool(true)]
+		defaultVariant: 1
+		offVariant: 0
+		prerequisites: [Prerequisite{ flagKey: "parent"; expected: .Bool(true) }]
+	}
+	t.Assert(eng.RegisterFlag(child).IsOk())
+	let rFail = eng.Evaluate("child", EvalContext.New("u1"))
+	t.Equal(rFail.reason, EvalReason.PrerequisiteFailed)
+	t.Equal(rFail.value, FlagValue.Bool(false))
+	// Enable parent -> child passes prerequisite
+	t.Assert(eng.RegisterFlag(FlagDefinition.BoolFlag("parent", true, true)).IsOk())
+	let rPass = eng.Evaluate("child", EvalContext.New("u1"))
+	t.Equal(rPass.reason, EvalReason.Default)
+	t.Equal(rPass.value, FlagValue.Bool(true))
+	// Self cycle rejected
+	let selfCyc = FlagDefinition{
+		key: "self-loop"
+		enabled: true
+		variants: [.Bool(false), .Bool(true)]
+		prerequisites: [Prerequisite{ flagKey: "self-loop"; expected: .Bool(true) }]
+	}
+	match eng.RegisterFlag(selfCyc) {
+		.Err(e) => t.Equal(e.Kind(), FlagErrorKind.CycleDetected)
+		.Ok(_) => t.Fail("expected CycleDetected for self loop")
+	}
+	// Mutual cycle A -> B -> A rejected (and rolled back cleanly)
+	let cycA = FlagDefinition{
+		key: "parent"
+		enabled: true
+		variants: [.Bool(false), .Bool(true)]
+		defaultVariant: 1
+		prerequisites: [Prerequisite{ flagKey: "child"; expected: .Bool(true) }]
+	}
+	match eng.RegisterFlag(cycA) {
+		.Err(e) => t.Equal(e.Kind(), FlagErrorKind.CycleDetected)
+		.Ok(_) => t.Fail("expected CycleDetected for mutual loop")
+	}
+	// Engine still evaluates cleanly after rollback
+	t.Equal(eng.EvaluateBool("child", EvalContext.New("u1"), false), true)
+}
+
+@Test
+fun TestExprTargetingRules(t: ^testing.Test) {
+	var eng = FlagEngine.New()
+	let f = FlagDefinition{
+		key: "discount"
+		enabled: true
+		variants: [.Int(0), .Int(10), .Int(25)]
+		defaultVariant: 0
+		rules: [
+			TargetingRule.MatchVariant("vip-us", #"tier == "gold" && country == "US" && age >= 21"#, 2),
+			TargetingRule.MatchVariant("staging-beta", #"env == "staging" || score > 90"#, 1),
+		]
+	}
+	t.Assert(eng.RegisterFlag(f).IsOk())
+	let c1 = EvalContext.New("u1")
+		.WithEnv("prod")
+		.WithStr("tier", "gold")
+		.WithStr("country", "US")
+		.WithInt("age", 30)
+	let r1 = eng.Evaluate("discount", c1)
+	t.Equal(r1.reason, EvalReason.RuleMatch)
+	t.Equal(r1.ruleId, "vip-us")
+	t.Equal(r1.value, FlagValue.Int(25))
+	let c2 = EvalContext.New("u2").WithEnv("staging").WithStr("tier", "free").WithInt("age", 19)
+	let r2 = eng.Evaluate("discount", c2)
+	t.Equal(r2.reason, EvalReason.RuleMatch)
+	t.Equal(r2.ruleId, "staging-beta")
+	t.Equal(r2.value, FlagValue.Int(10))
+	let c3 = EvalContext.New("u3").WithEnv("prod").WithStr("tier", "free").WithInt("score", 40)
+	let r3 = eng.Evaluate("discount", c3)
+	t.Equal(r3.reason, EvalReason.Default)
+	t.Equal(r3.value, FlagValue.Int(0))
+	// Invalid expression rejected at registration time
+	let bad = FlagDefinition{
+		key: "bad-expr"
+		variants: [.Bool(false), .Bool(true)]
+		rules: [TargetingRule.MatchVariant("bad", "tier ==", 1)]
+	}
+	match eng.RegisterFlag(bad) {
+		.Err(e) => t.Equal(e.Kind(), FlagErrorKind.InvalidRule)
+		.Ok(_) => t.Fail("expected InvalidRule")
+	}
+}
+
+@Test
+fun TestStickyRolloutUniformity10k(t: ^testing.Test) {
+	var eng20 = FlagEngine.New()
+	var eng50 = FlagEngine.New()
+	var engAb = FlagEngine.New()
+	let f20 = FlagDefinition{
+		key: "new-checkout"
+		enabled: true
+		variants: [.Bool(false), .Bool(true)]
+		defaultVariant: 0
+		rolloutPct: 20
+		rolloutVariant: 1
+		rolloutSalt: "exp-2026"
+	}
+	let f50 = FlagDefinition{
+		key: "new-checkout"
+		enabled: true
+		variants: [.Bool(false), .Bool(true)]
+		defaultVariant: 0
+		rolloutPct: 50
+		rolloutVariant: 1
+		rolloutSalt: "exp-2026"
+	}
+	let fAb = FlagDefinition{
+		key: "color-test"
+		enabled: true
+		variants: [.Str("a"), .Str("b"), .Str("c"), .Str("d")]
+		defaultVariant: 0
+		rolloutSalt: "ab-v1"
+		buckets: [
+			RolloutBucket{ variantIndex: 0; weight: 2500 },
+			RolloutBucket{ variantIndex: 1; weight: 2500 },
+			RolloutBucket{ variantIndex: 2; weight: 2500 },
+			RolloutBucket{ variantIndex: 3; weight: 2500 },
+		]
+	}
+	t.Assert(eng20.RegisterFlag(f20).IsOk())
+	t.Assert(eng50.RegisterFlag(f50).IsOk())
+	t.Assert(engAb.RegisterFlag(fAb).IsOk())
+	var hits20: I64 = 0
+	var hits50: I64 = 0
+	let counts = [0, 0, 0, 0]
+	var i: I64 = 0
+	for i < 10000 {
+		let ctx = EvalContext.New("user-${i}")
+		let r20 = eng20.Evaluate("new-checkout", ctx)
+		let r20Again = eng20.Evaluate("new-checkout", ctx)
+		t.Equal(r20.bucket, r20Again.bucket)
+		t.Equal(r20.variantIndex, r20Again.variantIndex)
+		let r50 = eng50.Evaluate("new-checkout", ctx)
+		if r20.variantIndex == 1 {
+			hits20 += 1
+			// Monotonicity: sticky 20% cohort must remain inside 50% cohort
+			t.Equal(r50.variantIndex, 1)
+			t.Equal(r50.reason, EvalReason.Rollout)
+		}
+		if r50.variantIndex == 1 {
+			hits50 += 1
+		}
+		let rAb = engAb.Evaluate("color-test", ctx)
+		t.Equal(rAb.reason, EvalReason.Rollout)
+		counts[rAb.variantIndex] = counts[rAb.variantIndex] + 1
+		i += 1
+	}
+	t.Assert(hits20 >= 1800 && hits20 <= 2200)
+	t.Assert(hits50 >= 4700 && hits50 <= 5300)
+	var b: I64 = 0
+	for b < 4 {
+		t.Assert(counts[b] >= 2300 && counts[b] <= 2700)
+		b += 1
+	}
+}
+
+@When(BuildTarget.HAS_FS)
+@Test
+fun TestSnapshotLoadingJsonTomlYaml(t: ^testing.Test) {
+	let jsonSnap = #"{"flags":{"search-v2":{"enabled":true,"variants":[false,true],"defaultVariant":0,"allowlist":["alice"],"rules":[{"id":"pro-rule","expr":"tier == \"pro\"","variant":1}],"rolloutPct":10,"rolloutVariant":1,"rolloutSalt":"s1"},"banner":{"enabled":true,"variants":[{"json":"{\"text\":\"v1\"}"},{"json":"{\"text\":\"v2\"}"}],"defaultVariant":1,"prerequisites":[{"flag":"search-v2","expected":true}]}}}"#
+	let eng = match LoadSnapshotJson(jsonSnap) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("json snapshot failed: ${e.ToString()}")
+			panic e.ToString()
+		}
+	}
+	t.Equal(eng.Count(), 2)
+	t.Equal(eng.EvaluateBool("search-v2", EvalContext.New("alice"), false), true)
+	t.Equal(eng.EvaluateJson("banner", EvalContext.New("alice"), "{}"), #"{"text":"v2"}"#)
+	let tomlSnap = """
+		[flags.checkout]
+		enabled = true
+		variants = ["legacy", "express"]
+		defaultVariant = 0
+		allowlist = ["bob"]
+
+		"""
+	let tEng = match LoadSnapshotToml(tomlSnap) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("toml snapshot failed: ${e.ToString()}")
+			panic e.ToString()
+		}
+	}
+	t.Equal(tEng.EvaluateStr("checkout", EvalContext.New("bob"), ""), "express")
+	let yamlSnap = """
+		flags:
+		  dark_mode:
+		    enabled: true
+		    variants: [false, true]
+		    defaultVariant: 1
+
+		"""
+	let yEng = match LoadSnapshotYaml(yamlSnap) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("yaml snapshot failed: ${e.ToString()}")
+			panic e.ToString()
+		}
+	}
+	t.Equal(yEng.EvaluateBool("dark_mode", EvalContext.New("carol"), false), true)
+	let all = yEng.EvaluateAll(EvalContext.New("carol"))
+	t.Equal(all.Len(), 1)
+}

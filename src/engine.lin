@@ -1,0 +1,481 @@
+//! Deterministic feature-flag evaluation engine with `expr` targeting and prerequisite cycle detection.
+
+import expr
+
+/// In-memory deterministic feature-flag engine.
+pub struct FlagEngine {
+	flags: Map[String, FlagDefinition]
+	limits: FlagLimits
+}
+
+fun ValidateVariantIndex(flagKey: String, label: String, idx: I64, count: I64) -> Unit ! FlagError {
+	if idx < 0 || idx >= count {
+		return .Err(FlagError.ForFlag(.InvalidVariant, flagKey, "${label} variant index ${idx} out of range (0..${count})"))
+	}
+	.Ok(.())
+}
+
+fun ContainsString(list: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < list.Len() {
+		if list[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+def FlagEngine {
+	/// Creates an empty engine with default safety limits.
+	pub fun New() -> FlagEngine {
+		FlagEngine{ flags: [:]; limits: FlagLimits.Default() }
+	}
+
+	/// Creates an empty engine enforcing custom safety limits.
+	pub fun NewWithLimits(limits: FlagLimits) -> FlagEngine ! FlagError {
+		try limits.Validate()
+		.Ok(FlagEngine{ flags: [:]; limits: limits })
+	}
+
+	/// Number of registered flags.
+	pub fun Count(self) -> I64 {
+		self.flags.Len()
+	}
+
+	/// Returns all registered flag keys.
+	pub fun FlagKeys(self) -> List[String] {
+		self.flags.Keys()
+	}
+
+	/// Looks up a flag definition by key.
+	pub fun GetFlag(self, key: String) -> ?FlagDefinition {
+		self.flags.Get(key)
+	}
+
+	/// Validates, compiles all `expr` targeting rules, registers a flag, and verifies acyclicity.
+	pub fun RegisterFlag(var self, defn: FlagDefinition) -> Unit ! FlagError {
+		if defn.key.Len() == 0 {
+			return .Err(FlagError.New(.InvalidDefinition, "flag key must not be empty"))
+		}
+		let alreadyExists = match self.flags.Get(defn.key) {
+			.Some(_) => true
+			.None => false
+		}
+		if self.flags.Len() >= self.limits.maxFlags && !alreadyExists {
+			return .Err(FlagError.ForFlag(.LimitExceeded, defn.key, "exceeds maxFlags"))
+		}
+		let vCount = defn.variants.Len()
+		if vCount == 0 {
+			return .Err(FlagError.ForFlag(.InvalidVariant, defn.key, "flag must declare at least one variant"))
+		}
+		try ValidateVariantIndex(defn.key, "default", defn.defaultVariant, vCount)
+		try ValidateVariantIndex(defn.key, "off", defn.offVariant, vCount)
+		try ValidateVariantIndex(defn.key, "allow", defn.allowVariant, vCount)
+		try ValidateVariantIndex(defn.key, "deny", defn.denyVariant, vCount)
+		if defn.rolloutPct > 100 || defn.rolloutPct < -1 {
+			return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rolloutPct must be -1 or 0..=100"))
+		}
+		if defn.rolloutPct >= 0 {
+			try ValidateVariantIndex(defn.key, "rollout", defn.rolloutVariant, vCount)
+		}
+		if defn.buckets.Len() > 0 {
+			var totalW: I64 = 0
+			var bi: I64 = 0
+			for bi < defn.buckets.Len() {
+				let b = defn.buckets[bi]
+				try ValidateVariantIndex(defn.key, "bucket", b.variantIndex, vCount)
+				if b.weight < 0 {
+					return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "bucket weight must be >= 0"))
+				}
+				totalW += b.weight
+				bi += 1
+			}
+			if totalW <= 0 {
+				return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "bucket total weight must be > 0"))
+			}
+		}
+		if defn.rules.Len() > self.limits.maxRulesPerFlag {
+			return .Err(FlagError.ForFlag(.LimitExceeded, defn.key, "exceeds maxRulesPerFlag"))
+		}
+		let compiledRules = List[TargetingRule].WithCapacity(defn.rules.Len())
+		var ri: I64 = 0
+		for ri < defn.rules.Len() {
+			let rule = defn.rules[ri]
+			if rule.expression.Len() == 0 {
+				return .Err(FlagError.ForFlag(.InvalidRule, defn.key, "rule '${rule.id}' has empty expression"))
+			}
+			if rule.expression.Len() > self.limits.maxExpressionBytes {
+				return .Err(FlagError.ForFlag(.LimitExceeded, defn.key, "rule '${rule.id}' exceeds maxExpressionBytes"))
+			}
+			if rule.rolloutPct > 100 || rule.rolloutPct < -1 {
+				return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rule '${rule.id}' rolloutPct must be -1 or 0..=100"))
+			}
+			if rule.buckets.Len() > 0 {
+				var totalW: I64 = 0
+				var bi: I64 = 0
+				for bi < rule.buckets.Len() {
+					let b = rule.buckets[bi]
+					try ValidateVariantIndex(defn.key, "rule bucket", b.variantIndex, vCount)
+					if b.weight < 0 {
+						return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rule bucket weight must be >= 0"))
+					}
+					totalW += b.weight
+					bi += 1
+				}
+				if totalW <= 0 {
+					return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rule bucket total weight must be > 0"))
+				}
+			} else {
+				try ValidateVariantIndex(defn.key, "rule", rule.variantIndex, vCount)
+			}
+			let prog = match expr.Compile(rule.expression) {
+				.Ok(p) => p
+				.Err(e) => return .Err(FlagError.ForFlag(.InvalidRule, defn.key, "rule '${rule.id}': ${e.ToString()}"))
+			}
+			compiledRules.Push(TargetingRule{
+				id: rule.id
+				expression: rule.expression
+				variantIndex: rule.variantIndex
+				rolloutPct: rule.rolloutPct
+				rolloutSalt: rule.rolloutSalt
+				buckets: rule.buckets
+				program: .Some(prog)
+			})
+			ri += 1
+		}
+		var stored = defn
+		stored.rules = compiledRules
+		let prev = self.flags.Get(defn.key)
+		self.flags.Set(defn.key, stored)
+		match self.DetectCycles() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => {
+				match prev {
+					.Some(old) => self.flags.Set(defn.key, old)
+					.None => {
+						self.flags.Delete(defn.key)
+					}
+				}
+				.Err(e)
+			}
+		}
+	}
+
+	/// Runs 3-color DFS across all registered flags to detect prerequisite cycles.
+	pub fun DetectCycles(self) -> Unit ! FlagError {
+		// 0 = unvisited, 1 = visiting, 2 = visited
+		let state: Map[String, I64] = [:]
+		let keys = self.flags.Keys()
+		keys.Sort()
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			let cur = match state.Get(k) {
+				.Some(s) => s
+				.None => 0
+			}
+			if cur == 0 {
+				try self.DfsCycleCheck(k, state, 0)
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	fun DfsCycleCheck(self, key: String, state: Map[String, I64], depth: I64) -> Unit ! FlagError {
+		if depth > self.limits.maxPrereqDepth {
+			return .Err(FlagError.ForFlag(.LimitExceeded, key, "prerequisite chain exceeds maxPrereqDepth"))
+		}
+		let defn = match self.flags.Get(key) {
+			.Some(d) => d
+			.None => return .Ok(.())
+		}
+		state.Set(key, 1)
+		var i: I64 = 0
+		for i < defn.prerequisites.Len() {
+			let prereqKey = defn.prerequisites[i].flagKey
+			let st = match state.Get(prereqKey) {
+				.Some(s) => s
+				.None => 0
+			}
+			if st == 1 {
+				return .Err(FlagError.ForFlag(.CycleDetected, key, "prerequisite cycle involving '${key}' -> '${prereqKey}'"))
+			}
+			if st == 0 {
+				try self.DfsCycleCheck(prereqKey, state, depth + 1)
+			}
+			i += 1
+		}
+		state.Set(key, 2)
+		.Ok(.())
+	}
+
+	/// Evaluates a flag deterministically and returns the variant plus full audit reason.
+	pub fun Evaluate(self, flagKey: String, ctx: EvalContext) -> EvalResult {
+		let visiting: Map[String, Bool] = [:]
+		let env = ctx.ToExprEnv()
+		self.EvalInternal(flagKey, ctx, env, visiting, 0)
+	}
+
+	fun EvalInternal(
+		self,
+		flagKey: String,
+		ctx: EvalContext,
+		env: expr.Env,
+		visiting: Map[String, Bool],
+		depth: I64,
+	) -> EvalResult {
+		if depth > self.limits.maxPrereqDepth {
+			return EvalResult{
+				flagKey: flagKey
+				value: .Bool(false)
+				variantIndex: -1
+				reason: .ErrorFallback
+				detail: "prerequisite depth exceeded"
+			}
+		}
+		match visiting.Get(flagKey) {
+			.Some(true) => return EvalResult{
+				flagKey: flagKey
+				value: .Bool(false)
+				variantIndex: -1
+				reason: .ErrorFallback
+				detail: "prerequisite cycle detected"
+			}
+			_ => {}
+		}
+		let defn = match self.flags.Get(flagKey) {
+			.Some(d) => d
+			.None => return EvalResult{
+				flagKey: flagKey
+				value: .Bool(false)
+				variantIndex: -1
+				reason: .FlagNotFound
+				detail: "flag not registered"
+			}
+		}
+		if !defn.enabled {
+			return EvalResult{
+				flagKey: flagKey
+				value: defn.variants[defn.offVariant]
+				variantIndex: defn.offVariant
+				reason: .Disabled
+			}
+		}
+		// Prerequisite checks
+		visiting.Set(flagKey, true)
+		var pi: I64 = 0
+		for pi < defn.prerequisites.Len() {
+			let prereq = defn.prerequisites[pi]
+			let pr = self.EvalInternal(prereq.flagKey, ctx, env, visiting, depth + 1)
+			if pr.reason == .FlagNotFound || pr.reason == .ErrorFallback || !pr.value.Equals(prereq.expected) {
+				visiting.Set(flagKey, false)
+				return EvalResult{
+					flagKey: flagKey
+					value: defn.variants[defn.offVariant]
+					variantIndex: defn.offVariant
+					reason: .PrerequisiteFailed
+					detail: "prerequisite '${prereq.flagKey}' expected ${prereq.expected.ToString()}, got ${pr.value.ToString()}"
+				}
+			}
+			pi += 1
+		}
+		visiting.Set(flagKey, false)
+		// Denylist takes highest targeting priority.
+		if ContainsString(defn.denylist, ctx.key) {
+			return EvalResult{
+				flagKey: flagKey
+				value: defn.variants[defn.denyVariant]
+				variantIndex: defn.denyVariant
+				reason: .Denylist
+			}
+		}
+		// Allowlist takes priority over targeting rules and rollouts.
+		if ContainsString(defn.allowlist, ctx.key) {
+			return EvalResult{
+				flagKey: flagKey
+				value: defn.variants[defn.allowVariant]
+				variantIndex: defn.allowVariant
+				reason: .Allowlist
+			}
+		}
+		// Ordered targeting rules evaluated with `expr`.
+		var ri: I64 = 0
+		for ri < defn.rules.Len() {
+			let rule = defn.rules[ri]
+			let matched = match rule.program {
+				.Some(prog) => match prog.Eval(env) {
+					.Ok(v) => match v {
+						.Bool(b) => b
+						_ => false
+					}
+					.Err(_) => false
+				}
+				.None => false
+			}
+			if matched {
+				if rule.buckets.Len() > 0 {
+					let salt = if rule.rolloutSalt.Len() > 0 {
+						rule.rolloutSalt
+					} else {
+						rule.id
+					}
+					let choice = SelectWeightedBucket(flagKey, salt, ctx.key, rule.buckets)
+					if choice.variantIndex >= 0 && choice.variantIndex < defn.variants.Len() {
+						return EvalResult{
+							flagKey: flagKey
+							value: defn.variants[choice.variantIndex]
+							variantIndex: choice.variantIndex
+							reason: .Rollout
+							ruleId: rule.id
+							bucket: choice.bucket
+						}
+					}
+				} else if rule.rolloutPct >= 0 {
+					let salt = if rule.rolloutSalt.Len() > 0 {
+						rule.rolloutSalt
+					} else {
+						rule.id
+					}
+					let dec = EvalPercentageRollout(flagKey, salt, ctx.key, rule.rolloutPct)
+					let chosen = if dec.matched {
+						rule.variantIndex
+					} else {
+						defn.defaultVariant
+					}
+					return EvalResult{
+						flagKey: flagKey
+						value: defn.variants[chosen]
+						variantIndex: chosen
+						reason: if dec.matched { .Rollout } else { .RuleMatch }
+						ruleId: rule.id
+						bucket: dec.bucket
+					}
+				} else {
+					return EvalResult{
+						flagKey: flagKey
+						value: defn.variants[rule.variantIndex]
+						variantIndex: rule.variantIndex
+						reason: .RuleMatch
+						ruleId: rule.id
+					}
+				}
+			}
+			ri += 1
+		}
+		// Flag-level weighted A/B/n buckets.
+		if defn.buckets.Len() > 0 {
+			let salt = if defn.rolloutSalt.Len() > 0 {
+				defn.rolloutSalt
+			} else {
+				"default"
+			}
+			let choice = SelectWeightedBucket(flagKey, salt, ctx.key, defn.buckets)
+			if choice.variantIndex >= 0 && choice.variantIndex < defn.variants.Len() {
+				return EvalResult{
+					flagKey: flagKey
+					value: defn.variants[choice.variantIndex]
+					variantIndex: choice.variantIndex
+					reason: .Rollout
+					bucket: choice.bucket
+				}
+			}
+		}
+		// Flag-level sticky percentage rollout.
+		if defn.rolloutPct >= 0 {
+			let salt = if defn.rolloutSalt.Len() > 0 {
+				defn.rolloutSalt
+			} else {
+				"default"
+			}
+			let dec = EvalPercentageRollout(flagKey, salt, ctx.key, defn.rolloutPct)
+			let chosen = if dec.matched {
+				defn.rolloutVariant
+			} else {
+				defn.defaultVariant
+			}
+			return EvalResult{
+				flagKey: flagKey
+				value: defn.variants[chosen]
+				variantIndex: chosen
+				reason: if dec.matched { .Rollout } else { .Default }
+				bucket: dec.bucket
+			}
+		}
+		EvalResult{
+			flagKey: flagKey
+			value: defn.variants[defn.defaultVariant]
+			variantIndex: defn.defaultVariant
+			reason: .Default
+		}
+	}
+
+	/// Evaluates a boolean flag with fallback `defaultVal`.
+	pub fun EvaluateBool(self, flagKey: String, ctx: EvalContext, defaultVal: Bool) -> Bool {
+		let res = self.Evaluate(flagKey, ctx)
+		match res.reason {
+			.FlagNotFound => defaultVal
+			.ErrorFallback => defaultVal
+			_ => match res.value.AsBool() {
+				.Some(b) => b
+				.None => defaultVal
+			}
+		}
+	}
+
+	/// Evaluates a string flag with fallback `defaultVal`.
+	pub fun EvaluateStr(self, flagKey: String, ctx: EvalContext, defaultVal: String) -> String {
+		let res = self.Evaluate(flagKey, ctx)
+		match res.reason {
+			.FlagNotFound => defaultVal
+			.ErrorFallback => defaultVal
+			_ => match res.value.AsStr() {
+				.Some(s) => s
+				.None => defaultVal
+			}
+		}
+	}
+
+	/// Evaluates an integer flag with fallback `defaultVal`.
+	pub fun EvaluateInt(self, flagKey: String, ctx: EvalContext, defaultVal: I64) -> I64 {
+		let res = self.Evaluate(flagKey, ctx)
+		match res.reason {
+			.FlagNotFound => defaultVal
+			.ErrorFallback => defaultVal
+			_ => match res.value.AsInt() {
+				.Some(n) => n
+				.None => defaultVal
+			}
+		}
+	}
+
+	/// Evaluates a JSON-variant flag with fallback `defaultJson`.
+	pub fun EvaluateJson(self, flagKey: String, ctx: EvalContext, defaultJson: String) -> String {
+		let res = self.Evaluate(flagKey, ctx)
+		match res.reason {
+			.FlagNotFound => defaultJson
+			.ErrorFallback => defaultJson
+			_ => match res.value.AsJson() {
+				.Some(j) => j
+				.None => defaultJson
+			}
+		}
+	}
+
+	/// Evaluates every registered flag for `ctx` and returns a map of audited results.
+	pub fun EvaluateAll(self, ctx: EvalContext) -> Map[String, EvalResult] {
+		let out: Map[String, EvalResult] = [:]
+		let env = ctx.ToExprEnv()
+		let keys = self.flags.Keys()
+		keys.Sort()
+		var i: I64 = 0
+		for i < keys.Len() {
+			let k = keys[i]
+			let visiting: Map[String, Bool] = [:]
+			out.Set(k, self.EvalInternal(k, ctx, env, visiting, 0))
+			i += 1
+		}
+		out
+	}
+}
