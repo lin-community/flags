@@ -1,6 +1,6 @@
 [package]
 name = "flags"
-version = "0.1.0"
+version = "0.1.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin deterministic feature flag engine with expr targeting rules, blake3 sticky percentage/A-B rollouts, prerequisite cycle detection, config snapshots, and full audit reasons."

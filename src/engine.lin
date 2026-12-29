@@ -15,6 +15,48 @@ fun ValidateVariantIndex(flagKey: String, label: String, idx: I64, count: I64) -
 	.Ok(.())
 }
 
+const ENGINE_MAX_I64: I64 = 9223372036854775807
+
+fun CloneStringList(src: List[String]) -> List[String] {
+	let out = List[String].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun CloneVariants(src: List[FlagValue]) -> List[FlagValue] {
+	let out = List[FlagValue].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun ClonePrerequisites(src: List[Prerequisite]) -> List[Prerequisite] {
+	let out = List[Prerequisite].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun CloneBuckets(src: List[RolloutBucket]) -> List[RolloutBucket] {
+	let out = List[RolloutBucket].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
 fun ContainsString(list: List[String], target: String) -> Bool {
 	var i: I64 = 0
 	for i < list.Len() {
@@ -88,6 +130,9 @@ def FlagEngine {
 				if b.weight < 0 {
 					return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "bucket weight must be >= 0"))
 				}
+				if b.weight > ENGINE_MAX_I64 - totalW {
+					return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "bucket total weight overflows I64"))
+				}
 				totalW += b.weight
 				bi += 1
 			}
@@ -120,6 +165,9 @@ def FlagEngine {
 					if b.weight < 0 {
 						return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rule bucket weight must be >= 0"))
 					}
+					if b.weight > ENGINE_MAX_I64 - totalW {
+						return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rule bucket total weight overflows I64"))
+					}
 					totalW += b.weight
 					bi += 1
 				}
@@ -139,13 +187,29 @@ def FlagEngine {
 				variantIndex: rule.variantIndex
 				rolloutPct: rule.rolloutPct
 				rolloutSalt: rule.rolloutSalt
-				buckets: rule.buckets
+				buckets: CloneBuckets(rule.buckets)
 				program: .Some(prog)
 			})
 			ri += 1
 		}
-		var stored = defn
-		stored.rules = compiledRules
+		let stored = FlagDefinition{
+			key: defn.key
+			enabled: defn.enabled
+			variants: CloneVariants(defn.variants)
+			defaultVariant: defn.defaultVariant
+			offVariant: defn.offVariant
+			prerequisites: ClonePrerequisites(defn.prerequisites)
+			allowlist: CloneStringList(defn.allowlist)
+			allowVariant: defn.allowVariant
+			denylist: CloneStringList(defn.denylist)
+			denyVariant: defn.denyVariant
+			rules: compiledRules
+			rolloutPct: defn.rolloutPct
+			rolloutVariant: defn.rolloutVariant
+			rolloutSalt: defn.rolloutSalt
+			buckets: CloneBuckets(defn.buckets)
+			description: defn.description
+		}
 		let prev = self.flags.Get(defn.key)
 		self.flags.Set(defn.key, stored)
 		match self.DetectCycles() {
@@ -162,10 +226,11 @@ def FlagEngine {
 		}
 	}
 
-	/// Runs 3-color DFS across all registered flags to detect prerequisite cycles.
+	/// Runs 3-color DFS across all registered flags to detect prerequisite cycles and depth limits.
 	pub fun DetectCycles(self) -> Unit ! FlagError {
 		// 0 = unvisited, 1 = visiting, 2 = visited
 		let state: Map[String, I64] = [:]
+		let heights: Map[String, I64] = [:]
 		let keys = self.flags.Keys()
 		keys.Sort()
 		var i: I64 = 0
@@ -176,22 +241,29 @@ def FlagEngine {
 				.None => 0
 			}
 			if cur == 0 {
-				try self.DfsCycleCheck(k, state, 0)
+				_ = try self.DfsCycleCheck(k, state, heights, 0)
 			}
 			i += 1
 		}
 		.Ok(.())
 	}
 
-	fun DfsCycleCheck(self, key: String, state: Map[String, I64], depth: I64) -> Unit ! FlagError {
+	fun DfsCycleCheck(
+		self,
+		key: String,
+		state: Map[String, I64],
+		heights: Map[String, I64],
+		depth: I64,
+	) -> I64 ! FlagError {
 		if depth > self.limits.maxPrereqDepth {
 			return .Err(FlagError.ForFlag(.LimitExceeded, key, "prerequisite chain exceeds maxPrereqDepth"))
 		}
 		let defn = match self.flags.Get(key) {
 			.Some(d) => d
-			.None => return .Ok(.())
+			.None => return .Ok(0)
 		}
 		state.Set(key, 1)
+		var maxChildHeight: I64 = 0
 		var i: I64 = 0
 		for i < defn.prerequisites.Len() {
 			let prereqKey = defn.prerequisites[i].flagKey
@@ -202,13 +274,26 @@ def FlagEngine {
 			if st == 1 {
 				return .Err(FlagError.ForFlag(.CycleDetected, key, "prerequisite cycle involving '${key}' -> '${prereqKey}'"))
 			}
-			if st == 0 {
-				try self.DfsCycleCheck(prereqKey, state, depth + 1)
+			let subH = if st == 0 {
+				try self.DfsCycleCheck(prereqKey, state, heights, depth + 1)
+			} else {
+				let h = match heights.Get(prereqKey) {
+					.Some(v) => v
+					.None => 0
+				}
+				if depth + 1 + h > self.limits.maxPrereqDepth {
+					return .Err(FlagError.ForFlag(.LimitExceeded, key, "prerequisite chain exceeds maxPrereqDepth"))
+				}
+				h
+			}
+			if subH + 1 > maxChildHeight {
+				maxChildHeight = subH + 1
 			}
 			i += 1
 		}
 		state.Set(key, 2)
-		.Ok(.())
+		heights.Set(key, maxChildHeight)
+		.Ok(maxChildHeight)
 	}
 
 	/// Evaluates a flag deterministically and returns the variant plus full audit reason.
@@ -445,6 +530,19 @@ def FlagEngine {
 			.ErrorFallback => defaultVal
 			_ => match res.value.AsInt() {
 				.Some(n) => n
+				.None => defaultVal
+			}
+		}
+	}
+
+	/// Evaluates a floating-point flag (promoting `Int` variants) with fallback `defaultVal`.
+	pub fun EvaluateFloat(self, flagKey: String, ctx: EvalContext, defaultVal: F64) -> F64 {
+		let res = self.Evaluate(flagKey, ctx)
+		match res.reason {
+			.FlagNotFound => defaultVal
+			.ErrorFallback => defaultVal
+			_ => match res.value.AsFloat() {
+				.Some(f) => f
 				.None => defaultVal
 			}
 		}

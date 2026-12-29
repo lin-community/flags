@@ -211,9 +211,9 @@ fun ParseFlagMap(flagKey: String, m: Map[String, config.ConfigValue]) -> FlagDef
 	})
 }
 
-/// Loads all flags defined under the `"flags"` map of a `config.Config` snapshot.
-pub fun LoadSnapshotFromConfig(cfg: config.Config) -> FlagEngine ! FlagError {
-	var engine = FlagEngine.New()
+/// Loads all flags defined under the `"flags"` map of a `config.Config` snapshot enforcing `limits`.
+pub fun LoadSnapshotFromConfigWithLimits(cfg: config.Config, limits: FlagLimits) -> FlagEngine ! FlagError {
+	var engine = try FlagEngine.NewWithLimits(limits)
 	let flagsNode = match cfg.Get("flags") {
 		.Some(v) => v
 		.None => return .Err(FlagError.New(.SnapshotParseError, "snapshot missing top-level 'flags' map"))
@@ -225,6 +225,9 @@ pub fun LoadSnapshotFromConfig(cfg: config.Config) -> FlagEngine ! FlagError {
 			var i: I64 = 0
 			for i < keys.Len() {
 				let k = keys[i]
+				if k.Len() == 0 {
+					return .Err(FlagError.New(.SnapshotParseError, "flag key must not be empty"))
+				}
 				let entry = match m.Get(k) {
 					.Some(v) => v
 					.None => continue
@@ -242,6 +245,11 @@ pub fun LoadSnapshotFromConfig(cfg: config.Config) -> FlagEngine ! FlagError {
 		}
 		_ => .Err(FlagError.New(.SnapshotParseError, "top-level 'flags' must be a map"))
 	}
+}
+
+/// Loads all flags defined under the `"flags"` map of a `config.Config` snapshot.
+pub fun LoadSnapshotFromConfig(cfg: config.Config) -> FlagEngine ! FlagError {
+	LoadSnapshotFromConfigWithLimits(cfg, FlagLimits.Default())
 }
 
 /// Loads a flag snapshot from JSON text via `config.ConfigBuilder`.

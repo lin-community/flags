@@ -59,8 +59,11 @@ pub fun EvalPercentageRollout(flagKey: String, salt: String, subjectKey: String,
 	RolloutDecision{ matched: bucket < threshold; bucket: bucket }
 }
 
+const BUCKET_MAX_I64: I64 = 9223372036854775807
+
 /// Selects a variant index from weighted A/B/n buckets using deterministic BLAKE3 hashing.
-/// Returns `variantIndex = -1, bucket = -1` if `buckets` is empty or total weight <= 0.
+/// Returns `variantIndex = -1, bucket = -1` if `buckets` is empty, has negative weights,
+/// overflows `I64`, or has total weight <= 0.
 pub fun SelectWeightedBucket(
 	flagKey: String,
 	salt: String,
@@ -73,8 +76,15 @@ pub fun SelectWeightedBucket(
 	var totalWeight: I64 = 0
 	var i: I64 = 0
 	for i < buckets.Len() {
-		if buckets[i].weight > 0 {
-			totalWeight += buckets[i].weight
+		let w = buckets[i].weight
+		if w < 0 {
+			return BucketChoice{ variantIndex: -1; bucket: -1 }
+		}
+		if w > 0 {
+			if w > BUCKET_MAX_I64 - totalWeight {
+				return BucketChoice{ variantIndex: -1; bucket: -1 }
+			}
+			totalWeight += w
 		}
 		i += 1
 	}

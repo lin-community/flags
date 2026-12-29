@@ -182,64 +182,58 @@ pub struct EvalContext {
 	pub attributes: Map[String, FlagValue] = [:]
 }
 
+fun CloneFlagMap(src: Map[String, FlagValue]) -> Map[String, FlagValue] {
+	let out: Map[String, FlagValue] = [:]
+	let keys = src.Keys()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		match src.Get(k) {
+			.Some(v) => out.Set(k, v)
+			.None => {}
+		}
+		i += 1
+	}
+	out
+}
+
 def EvalContext {
 	pub fun New(key: String) -> EvalContext {
 		EvalContext{ key: key; environment: ""; attributes: [:] }
 	}
 
 	pub fun WithEnv(self, environment: String) -> EvalContext {
-		EvalContext{ key: self.key; environment: environment; attributes: self.attributes }
+		EvalContext{
+			key: self.key
+			environment: environment
+			attributes: CloneFlagMap(self.attributes)
+		}
 	}
 
 	pub fun WithAttr(self, name: String, value: FlagValue) -> EvalContext {
-		self.attributes.Set(name, value)
-		EvalContext{
-			key: self.key
-			environment: self.environment
-			attributes: self.attributes
-		}
+		let attrs = CloneFlagMap(self.attributes)
+		attrs.Set(name, value)
+		EvalContext{ key: self.key; environment: self.environment; attributes: attrs }
 	}
 
 	pub fun WithStr(self, name: String, value: String) -> EvalContext {
-		self.attributes.Set(name, .Str(value))
-		EvalContext{
-			key: self.key
-			environment: self.environment
-			attributes: self.attributes
-		}
+		self.WithAttr(name, .Str(value))
 	}
 
 	pub fun WithInt(self, name: String, value: I64) -> EvalContext {
-		self.attributes.Set(name, .Int(value))
-		EvalContext{
-			key: self.key
-			environment: self.environment
-			attributes: self.attributes
-		}
+		self.WithAttr(name, .Int(value))
 	}
 
 	pub fun WithFloat(self, name: String, value: F64) -> EvalContext {
-		self.attributes.Set(name, .Float(value))
-		EvalContext{
-			key: self.key
-			environment: self.environment
-			attributes: self.attributes
-		}
+		self.WithAttr(name, .Float(value))
 	}
 
 	pub fun WithBool(self, name: String, value: Bool) -> EvalContext {
-		self.attributes.Set(name, .Bool(value))
-		EvalContext{
-			key: self.key
-			environment: self.environment
-			attributes: self.attributes
-		}
+		self.WithAttr(name, .Bool(value))
 	}
 
 	pub fun ToExprEnv(self) -> expr.Env {
 		let env: expr.Env = [:]
-		env.Set("key", expr.ExprValue.Str(self.key))
-		env.Set("env", expr.ExprValue.Str(self.environment))
 		let keys = self.attributes.Keys()
 		var i: I64 = 0
 		for i < keys.Len() {
@@ -250,6 +244,9 @@ def EvalContext {
 			}
 			i += 1
 		}
+		// Canonical subject key and environment cannot be spoofed by user attributes.
+		env.Set("key", expr.ExprValue.Str(self.key))
+		env.Set("env", expr.ExprValue.Str(self.environment))
 		env
 	}
 }
