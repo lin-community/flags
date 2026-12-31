@@ -5,9 +5,9 @@ version = 1
 name = "blake3"
 git = "https://github.com/lin-community/blake3.git"
 requested = "version:^0.1.1"
-rev = "7f02b36d5daed2640f6fc06bbd99eccf50579f6c"
+rev = "bda73ae80b258e9e462da5299449fc5ac149742a"
 pkg = "lin-community/blake3"
-version = "0.1.4"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
