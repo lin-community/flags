@@ -15,19 +15,19 @@ Pure-Lin deterministic feature flag evaluation engine with `expr` attribute targ
 
 ```toml
 [dependencies]
-"lin-community/flags" = "0.1.2"
+"lin-community/flags" = "^0.1.4"
 ```
 
-Requires Lin `>=0.22.0-rc.1`.
+Requires Lin `>=0.22.0`.
 
 ## Benchmarks
 
-Verified on `Lin 0.22.0-rc.1` (`aarch64-macos`, `--opt speed --samples 5 --time 200ms`):
+Verified on `Lin 0.22.0` (`aarch64-macos`, `--opt speed --time 100ms --samples 3`):
 
-| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup |
-| --- | --- | --- | --- |
-| `BenchHashBucket1000` | `1.1 ms` (`172.7 KB / 5,023 allocs`) | `333.4 us` (`31.0 KB / 991 allocs`) | **3.30x** |
-| `BenchEvalRuleAndRollout` | `3.8 us` (`1.9 KB / 17 allocs`) | `1.6 us` (`770 B / 4 allocs`) | **2.38x** |
+| Benchmark | `0.1.4` Median | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| `BenchHashBucket1000` | `395.6 us` | `31.4 KB` | `1,005` |
+| `BenchEvalRuleAndRollout` | `1.8 us` | `773 B` | `4` |
 
 ## Quick Start
 

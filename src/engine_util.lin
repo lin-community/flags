@@ -1,0 +1,280 @@
+//! Internal compilation, validation, and expression-variable helpers for `FlagEngine`.
+
+import expr
+
+struct FlagEntry {
+	defn: FlagDefinition
+	ruleVarNames: List[String]
+	rulesNeedAllVars: Bool
+}
+
+@Inline
+@NoGC
+fun IsRuleIdentStart(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+@Inline
+@NoGC
+fun IsRuleIdentCont(b: U8) -> Bool {
+	IsRuleIdentStart(b) || (b >= b'0' && b <= b'9')
+}
+
+/// Extracts all top-level variable names referenced by `exprSrc` into `out` (deduplicated).
+/// Returns `true` if conservative full-env fallback is needed (e.g. non-ASCII identifier).
+fun CollectRuleVarNames(exprSrc: String, out: List[String]) -> Bool {
+	let bs = exprSrc.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	var prevNonWs: U8 = 0u8
+	for i < n {
+		let b = bs[i]
+		if b == b'"' || b == b'\'' {
+			let q = b
+			i += 1
+			for i < n {
+				let c = bs[i]
+				if c == b'\\' {
+					i += 2
+				} else if c == q {
+					i += 1
+					break
+				} else {
+					i += 1
+				}
+			}
+			prevNonWs = q
+		} else if IsRuleIdentStart(b) {
+			let start = i
+			i += 1
+			for i < n && IsRuleIdentCont(bs[i]) {
+				i += 1
+			}
+			if prevNonWs != b'.' {
+				var look = i
+				for look < n && (bs[look] == b' ' || bs[look] == b'\t' || bs[look] == b'\r' || bs[look] == b'\n') {
+					look += 1
+				}
+				let isCall = look < n && bs[look] == b'('
+				if !isCall {
+					let name = exprSrc.Slice(start, i)
+					if name != "true" && name != "false" && name != "null" && name != "nil" &&
+							name != "in" && name != "and" && name != "or" && name != "not" {
+						if !ContainsString(out, name) {
+							out.Push(name)
+						}
+					}
+				}
+			}
+			prevNonWs = b'a'
+		} else if b >= 0x80u8 {
+			return true
+		} else {
+			if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+				prevNonWs = b
+			}
+			i += 1
+		}
+	}
+	false
+}
+
+/// Builds a minimal `expr.Env` containing only the variables referenced by a flag's rules,
+/// while strictly preserving canonical `key` / `env` spoof protection.
+fun BuildMinimalRuleEnv(ctx: EvalContext, varNames: List[String]) -> expr.Env {
+	let env: expr.Env = [:]
+	let n = varNames.Len()
+	var i: I64 = 0
+	for i < n {
+		let name = varNames[i]
+		if name == "key" {
+			env.Set("key", expr.ExprValue.Str(ctx.key))
+		} else if name == "env" {
+			env.Set("env", expr.ExprValue.Str(ctx.environment))
+		} else {
+			match ctx.attributes.Get(name) {
+				.Some(v) => env.Set(name, v.ToExprValue())
+				.None => {}
+			}
+		}
+		i += 1
+	}
+	env
+}
+
+fun ValidateVariantIndex(flagKey: String, label: String, idx: I64, count: I64) -> Unit ! FlagError {
+	if idx < 0 || idx >= count {
+		return .Err(FlagError.ForFlag(.InvalidVariant, flagKey, "${label} variant index ${idx} out of range (0..${count})"))
+	}
+	.Ok(.())
+}
+
+const ENGINE_MAX_I64: I64 = 9223372036854775807
+
+fun CloneStringList(src: List[String]) -> List[String] {
+	let out = List[String].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun CloneVariants(src: List[FlagValue]) -> List[FlagValue] {
+	let out = List[FlagValue].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun ClonePrerequisites(src: List[Prerequisite]) -> List[Prerequisite] {
+	let out = List[Prerequisite].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun CloneBuckets(src: List[RolloutBucket]) -> List[RolloutBucket] {
+	let out = List[RolloutBucket].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun ContainsString(list: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < list.Len() {
+		if list[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Validates and compiles a `FlagDefinition` into a stored `FlagEntry`.
+fun CompileFlagEntry(defn: FlagDefinition, limits: FlagLimits) -> FlagEntry ! FlagError {
+	let vCount = defn.variants.Len()
+	if vCount == 0 {
+		return .Err(FlagError.ForFlag(.InvalidVariant, defn.key, "flag must declare at least one variant"))
+	}
+	try ValidateVariantIndex(defn.key, "default", defn.defaultVariant, vCount)
+	try ValidateVariantIndex(defn.key, "off", defn.offVariant, vCount)
+	try ValidateVariantIndex(defn.key, "allow", defn.allowVariant, vCount)
+	try ValidateVariantIndex(defn.key, "deny", defn.denyVariant, vCount)
+	if defn.rolloutPct > 100 || defn.rolloutPct < -1 {
+		return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rolloutPct must be -1 or 0..=100"))
+	}
+	if defn.rolloutPct >= 0 {
+		try ValidateVariantIndex(defn.key, "rollout", defn.rolloutVariant, vCount)
+	}
+	if defn.buckets.Len() > 0 {
+		var totalW: I64 = 0
+		var bi: I64 = 0
+		for bi < defn.buckets.Len() {
+			let b = defn.buckets[bi]
+			try ValidateVariantIndex(defn.key, "bucket", b.variantIndex, vCount)
+			if b.weight < 0 {
+				return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "bucket weight must be >= 0"))
+			}
+			if b.weight > ENGINE_MAX_I64 - totalW {
+				return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "bucket total weight overflows I64"))
+			}
+			totalW += b.weight
+			bi += 1
+		}
+		if totalW <= 0 {
+			return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "bucket total weight must be > 0"))
+		}
+	}
+	if defn.rules.Len() > limits.maxRulesPerFlag {
+		return .Err(FlagError.ForFlag(.LimitExceeded, defn.key, "exceeds maxRulesPerFlag"))
+	}
+	let compiledRules = List[TargetingRule].WithCapacity(defn.rules.Len())
+	let ruleVarNames: List[String] = []
+	var rulesNeedAllVars = false
+	var ri: I64 = 0
+	for ri < defn.rules.Len() {
+		let rule = defn.rules[ri]
+		if rule.expression.Len() == 0 {
+			return .Err(FlagError.ForFlag(.InvalidRule, defn.key, "rule '${rule.id}' has empty expression"))
+		}
+		if rule.expression.Len() > limits.maxExpressionBytes {
+			return .Err(FlagError.ForFlag(.LimitExceeded, defn.key, "rule '${rule.id}' exceeds maxExpressionBytes"))
+		}
+		if rule.rolloutPct > 100 || rule.rolloutPct < -1 {
+			return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rule '${rule.id}' rolloutPct must be -1 or 0..=100"))
+		}
+		if rule.buckets.Len() > 0 {
+			var totalW: I64 = 0
+			var bi: I64 = 0
+			for bi < rule.buckets.Len() {
+				let b = rule.buckets[bi]
+				try ValidateVariantIndex(defn.key, "rule bucket", b.variantIndex, vCount)
+				if b.weight < 0 {
+					return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rule bucket weight must be >= 0"))
+				}
+				if b.weight > ENGINE_MAX_I64 - totalW {
+					return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rule bucket total weight overflows I64"))
+				}
+				totalW += b.weight
+				bi += 1
+			}
+			if totalW <= 0 {
+				return .Err(FlagError.ForFlag(.InvalidRollout, defn.key, "rule bucket total weight must be > 0"))
+			}
+		} else {
+			try ValidateVariantIndex(defn.key, "rule", rule.variantIndex, vCount)
+		}
+		let prog = match expr.Compile(rule.expression) {
+			.Ok(p) => p
+			.Err(e) => return .Err(FlagError.ForFlag(.InvalidRule, defn.key, "rule '${rule.id}': ${e.ToString()}"))
+		}
+		if !rulesNeedAllVars && CollectRuleVarNames(rule.expression, ruleVarNames) {
+			rulesNeedAllVars = true
+		}
+		compiledRules.Push(TargetingRule{
+			id: rule.id
+			expression: rule.expression
+			variantIndex: rule.variantIndex
+			rolloutPct: rule.rolloutPct
+			rolloutSalt: rule.rolloutSalt
+			buckets: CloneBuckets(rule.buckets)
+			program: .Some(prog)
+		})
+		ri += 1
+	}
+	let stored = FlagDefinition{
+		key: defn.key
+		enabled: defn.enabled
+		variants: CloneVariants(defn.variants)
+		defaultVariant: defn.defaultVariant
+		offVariant: defn.offVariant
+		prerequisites: ClonePrerequisites(defn.prerequisites)
+		allowlist: CloneStringList(defn.allowlist)
+		allowVariant: defn.allowVariant
+		denylist: CloneStringList(defn.denylist)
+		denyVariant: defn.denyVariant
+		rules: compiledRules
+		rolloutPct: defn.rolloutPct
+		rolloutVariant: defn.rolloutVariant
+		rolloutSalt: defn.rolloutSalt
+		buckets: CloneBuckets(defn.buckets)
+		description: defn.description
+	}
+	.Ok(FlagEntry{
+		defn: stored
+		ruleVarNames: ruleVarNames
+		rulesNeedAllVars: rulesNeedAllVars
+	})
+}
